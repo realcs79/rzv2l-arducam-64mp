@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: GPL-2.0
+/dts-v1/;
+/plugin/;
+
+/*
+ * Focus overlay: arducam64mp-rzboard-gpio-confirmed.dts plus
+ *   1. i2c0 child dw9817_arducam64mp@c ("dongwoon,dw9817-vcm", reg 0x0c, VDD-supply = cam1_reg)
+ *   2. lens-focus on arducam_64mp@1a
+ * Both follow the Raspberry Pi arducam-64mp overlay (GPL-2.0). With this overlay the sensor
+ * registers no video node until dw9807-vcm.ko is loaded too.
+ */
+/* Not "/ {": dtc would put these nodes outside of the fragments, and the kernel ignores them there */
+&{/} {
+	cam1_reg: arducam-vana-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "arducam_vana";
+		gpio = <&pinctrl 0x10 0>;
+		enable-active-high;
+		status = "okay";
+	};
+
+	arducam_vdig_dummy: arducam-vdig-dummy {
+		compatible = "regulator-fixed";
+		regulator-name = "arducam_vdig";
+		status = "okay";
+	};
+
+	arducam_vddl_dummy: arducam-vddl-dummy {
+		compatible = "regulator-fixed";
+		regulator-name = "arducam_vddl";
+		status = "okay";
+	};
+};
+
+&cru {
+	status = "okay";
+};
+
+&csi2 {
+	status = "okay";
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		port@0 {
+			reg = <0>;
+			csi2_in_arducam: endpoint {
+				clock-lanes = <0>;
+				data-lanes = <1 2>;
+				clock-noncontinuous;
+				link-frequencies = /bits/ 64 <456000000>;
+				remote-endpoint = <&arducam_64mp_out>;
+			};
+		};
+	};
+};
+
+&i2c0 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	arducam_64mp_vcm: dw9817_arducam64mp@c {
+		compatible = "dongwoon,dw9817-vcm";
+		reg = <0x0c>;
+		status = "okay";
+		VDD-supply = <&cam1_reg>;
+	};
+
+	arducam_64mp: arducam_64mp@1a {
+		compatible = "arducam,64mp";
+		reg = <0x1a>;
+		status = "okay";
+		clocks = <&clk_ext_camera>;
+		clock-names = "xclk";
+
+		VANA-supply = <&cam1_reg>;
+		VDIG-supply = <&arducam_vdig_dummy>;
+		VDDL-supply = <&arducam_vddl_dummy>;
+		lens-focus = <&arducam_64mp_vcm>;
+
+		port {
+			arducam_64mp_out: endpoint {
+				clock-lanes = <0>;
+				data-lanes = <1 2>;
+				clock-noncontinuous;
+				link-frequencies = /bits/ 64 <456000000>;
+				remote-endpoint = <&csi2_in_arducam>;
+			};
+		};
+	};
+};

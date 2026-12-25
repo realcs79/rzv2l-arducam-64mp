@@ -1,0 +1,387 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 realcs79
+#
+# rzcam-still: One-line color still capture (JPG/PNG) for Arducam 64MP on RZBoard V2L.
+# Uses CRU HW demosaic (YUYV) + Linear Matrix WB + on-board numpy/cv2 gamma 2.2 encoding.
+set -eu
+umask 022
+export PYTHONDONTWRITEBYTECODE=1
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=rzcam-common.sh
+. "$SCRIPT_DIR/rzcam-common.sh"
+
+usage() {
+    cat <<'EOF'
+Usage:
+  rzcam-still -o <output.jpg|output.png> [options]
+  rzcam-still --tiles auto [--tiles-dir DIR] [--exposure 1200] [--gain 640] [--skip 3]
+
+Options:
+  -o, --output PATH      Output image path (required for baseline capture and --tiles manifest.json;
+                         optional/ignored for --tiles auto because 9152x6944 stitching runs on PC)
+  --mode NAME            Resolution preset: full4x4|4mp (2312x1736, default),
+                         1080p|fhd (1920x1080), 720p|hd (1280x720), or experimental
+                         roi-l0 (2288x1736 unbinned crop; separate clean-boot L0 KO)
+  --width W --height H   Explicit resolution (2312x1736, 1920x1080, 1280x720, or 2288x1736)
+  --tiles SPEC           Tile mode:
+                         - <manifest.json>: offline stitch of validated CRU-RAW10-P64-CONT tiles
+                           into -o preview (and optional --raw-out).
+                         - auto: live multi-ROI 4x2 (8x 2336x3504, defaults exp=1200 gain=640)
+                           capture on board using multi-ROI tiles KO (/home/root/rzcam/ko-tiles/
+                           or RZCAM_TILES_KO+RZCAM_TILES_KO_SHA; requires clean boot, never mixed
+                           with baseline KO). Board performs 8-tile capture + SHA256SUMS ONLY;
+                           9152x6944 verification and color PNG stitching (~1.3 GiB peak RAM vs
+                           ~800 MiB board free RAM after 8 tiles) run on PC in one line via
+                           tools/reverify-tiles-4x2.ps1 or tools/run-rzcam-tiles-auto.ps1.
+  --tiles-layout NAME    (with --tiles auto) Layout: 4x2 (default, 2336x3504 ov64),
+                         4x2-doc (2304x3504), or 4x4 (2336x1776 height fallback)
+  --tiles-dir PATH       (with --tiles auto) New or empty directory for raw tiles & SHA256SUMS
+                         (default: mktemp -d /tmp/rzcam-tiles.XXXXXX)
+  --tiles-tools DIR      (with --tiles auto) Directory containing capture_tiles.py
+                         (default: RZCAM_TILES_TOOLS_DIR, <rzcam>/tiles-tools, or ../fullres/trial-tiles)
+  --raw-out PATH         (with --tiles manifest.json) Save stitched 16-bit LE RAW to PATH
+  --preview-scale N      (with --tiles manifest.json) Downscale factor 1..8 for preview (default: 4)
+  --max-overlap-diff N   (with --tiles manifest.json) Max allowed 10-bit overlap diff (default: 128)
+  --exposure N           Sensor exposure lines (default: 1200; <=350ms guard for baseline, 9..6982 for --tiles auto)
+  --gain N               Sensor analogue_gain 0..1008 (default: 896 baseline, 640 --tiles auto)
+  --lens-position N      Hold the lens at focus position 0..1023 while capturing (all 8 tiles with --tiles auto)
+  --autofocus            Search focus once before capturing, then hold that position. Both focus options
+                         need the AF overlay boot and <rzcam>/af-tools (af-rzcam scripts + dw9807-vcm.ko)
+  --vblank N             Explicit vertical_blanking override (optional; <=350ms guard)
+  --awb on|off           CRU Linear Matrix WB preset on|off (default: on)
+  --lmx R,G,B,RR,GG,BB   Custom CRU Linear Matrix (implies --awb on;
+                         default: -14,-15,-13,2064,1088,1746)
+  --png                  Encode PNG (also auto-selected when -o ends with .png)
+  --quality Q            JPEG quality 1..100 (default: 92)
+  --gamma G              Gamma correction >0..10 (default: 2.2; use 1.0 for linear)
+  --skip N               Warmup frames to discard before saving 1 frame (default: 3)
+  --keep-yuyv PATH       Also save raw CRU YUYV frame to PATH
+  --keep-module          Keep arducam_64mp loaded after capture (default)
+  --rmmod                Unload arducam_64mp via I2C unbind+rmmod if idle (refcnt<=1);
+                         reboot required before next capture
+  -h, --help             Show this help
+EOF
+}
+
+OUT_PATH=''
+MODE_NAME=''
+REQ_W=''
+REQ_H=''
+EXPOSURE="$RZCAM_DEFAULT_EXPOSURE"
+GAIN="$RZCAM_DEFAULT_GAIN"
+EXPOSURE_SET=0
+GAIN_SET=0
+VBLANK_IN=''
+AWB='on'
+LMX_SPEC="$RZCAM_DEFAULT_LMX"
+LMX_CUSTOM=0
+FORCE_PNG=0
+QUALITY="$RZCAM_DEFAULT_QUALITY"
+GAMMA="$RZCAM_DEFAULT_GAMMA"
+SKIP="$RZCAM_DEFAULT_SKIP"
+KEEP_YUYV=''
+DO_RMMOD=0
+TILES_SPEC=''
+TILES_LAYOUT='4x2'
+TILES_DIR=''
+TILES_TOOLS="${RZCAM_TILES_TOOLS_DIR:-}"
+RAW_OUT=''
+PREVIEW_SCALE=4
+MAX_OVERLAP_DIFF=128
+CAPTURE_OPTS_SET=0
+BASELINE_ONLY_OPT=''
+
+if [ "$#" -eq 0 ]; then
+    usage >&2
+    exit 2
+fi
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o|--output)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_output
+            OUT_PATH="$2"; shift 2 ;;
+        --mode)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_mode
+            MODE_NAME="$2"; CAPTURE_OPTS_SET=1; BASELINE_ONLY_OPT="${BASELINE_ONLY_OPT:-$1}"; shift 2 ;;
+        --width)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_width
+            REQ_W="$2"; CAPTURE_OPTS_SET=1; BASELINE_ONLY_OPT="${BASELINE_ONLY_OPT:-$1}"; shift 2 ;;
+        --height)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_height
+            REQ_H="$2"; CAPTURE_OPTS_SET=1; BASELINE_ONLY_OPT="${BASELINE_ONLY_OPT:-$1}"; shift 2 ;;
+        --exposure)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_exposure
+            EXPOSURE="$2"; EXPOSURE_SET=1; CAPTURE_OPTS_SET=1; shift 2 ;;
+        --gain)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_gain
+            GAIN="$2"; GAIN_SET=1; CAPTURE_OPTS_SET=1; shift 2 ;;
+        --lens-position)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_lens_position
+            RZCAM_LENS_POSITION="$2"; RZCAM_FOCUS="${RZCAM_FOCUS}manual"; CAPTURE_OPTS_SET=1; shift 2 ;;
+        --autofocus)
+            RZCAM_FOCUS="${RZCAM_FOCUS}autofocus"; CAPTURE_OPTS_SET=1; shift ;;
+        --vblank)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_vblank
+            VBLANK_IN="$2"; CAPTURE_OPTS_SET=1; BASELINE_ONLY_OPT="${BASELINE_ONLY_OPT:-$1}"; shift 2 ;;
+        --awb)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_awb
+            AWB="$2"; CAPTURE_OPTS_SET=1; BASELINE_ONLY_OPT="${BASELINE_ONLY_OPT:-$1}"; shift 2 ;;
+        --lmx)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_lmx
+            LMX_SPEC="$2"; LMX_CUSTOM=1; CAPTURE_OPTS_SET=1; BASELINE_ONLY_OPT="${BASELINE_ONLY_OPT:-$1}"; shift 2 ;;
+        --png)
+            FORCE_PNG=1; shift ;;
+        --quality)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_quality
+            QUALITY="$2"; shift 2 ;;
+        --gamma)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_gamma
+            GAMMA="$2"; shift 2 ;;
+        --skip)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_skip
+            SKIP="$2"; CAPTURE_OPTS_SET=1; shift 2 ;;
+        --keep-yuyv)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_keep_yuyv
+            KEEP_YUYV="$2"; CAPTURE_OPTS_SET=1; BASELINE_ONLY_OPT="${BASELINE_ONLY_OPT:-$1}"; shift 2 ;;
+        --tiles)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_tiles
+            TILES_SPEC="$2"; shift 2 ;;
+        --tiles-layout)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_tiles_layout
+            TILES_LAYOUT="$2"; shift 2 ;;
+        --tiles-dir)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_tiles_dir
+            TILES_DIR="$2"; shift 2 ;;
+        --tiles-tools)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_tiles_tools
+            TILES_TOOLS="$2"; shift 2 ;;
+        --raw-out)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_raw_out
+            RAW_OUT="$2"; shift 2 ;;
+        --preview-scale)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_preview_scale
+            PREVIEW_SCALE="$2"; shift 2 ;;
+        --max-overlap-diff)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_max_overlap_diff
+            MAX_OVERLAP_DIFF="$2"; shift 2 ;;
+        --keep-module)
+            DO_RMMOD=0; shift ;;
+        --rmmod)
+            DO_RMMOD=1; CAPTURE_OPTS_SET=1; BASELINE_ONLY_OPT="${BASELINE_ONLY_OPT:-$1}"; shift ;;
+        -h|--help)
+            usage
+            exit 0 ;;
+        *)
+            rzcam_die "unknown_option:$1" ;;
+    esac
+done
+
+case "$RZCAM_FOCUS" in
+    ''|autofocus) ;;
+    manual)
+        rzcam_check_uint lens_position "$RZCAM_LENS_POSITION"
+        [ "${#RZCAM_LENS_POSITION}" -le 4 ] && [ "$RZCAM_LENS_POSITION" -le 1023 ] || \
+            rzcam_die "lens_position_out_of_range_0_to_1023:${RZCAM_LENS_POSITION}" ;;
+    *) rzcam_die "use_one_of_--lens-position_or_--autofocus_once" ;;
+esac
+
+if [ "$TILES_SPEC" = 'auto' ]; then
+    if [ -n "$BASELINE_ONLY_OPT" ]; then
+        rzcam_die "cannot_combine_--tiles_auto_with_baseline_option:${BASELINE_ONLY_OPT}"
+    fi
+    case "$TILES_LAYOUT" in
+        4x2|4x2-doc|4x4) ;;
+        *) rzcam_die "unsupported_tiles_layout:${TILES_LAYOUT}_use_4x2_4x2-doc_or_4x4" ;;
+    esac
+    if [ "$EXPOSURE_SET" = 0 ]; then
+        EXPOSURE="$RZCAM_DEFAULT_TILES_EXPOSURE"
+    fi
+    if [ "$GAIN_SET" = 0 ]; then
+        GAIN="$RZCAM_DEFAULT_TILES_GAIN"
+    fi
+    rzcam_check_uint exposure "$EXPOSURE"
+    [ "$EXPOSURE" -ge "$RZCAM_EXPOSURE_MIN" ] && [ "$EXPOSURE" -le 6982 ] || \
+        rzcam_die "tiles_exposure_out_of_range_9_to_6982:${EXPOSURE}"
+    rzcam_check_uint gain "$GAIN"
+    [ "$GAIN" -ge 0 ] && [ "$GAIN" -le "$RZCAM_AGAIN_MAX" ] || \
+        rzcam_die "gain_out_of_range_0_to_${RZCAM_AGAIN_MAX}:${GAIN}"
+    rzcam_check_uint skip "$SKIP"
+    [ "$SKIP" -ge 0 ] && [ "$SKIP" -le 15 ] || rzcam_die "tiles_skip_out_of_range_0_to_15:${SKIP}"
+
+    if [ -e "$TILES_DIR" ] && { [ ! -d "$TILES_DIR" ] || [ -n "$(ls -A "$TILES_DIR")" ]; }; then
+        rzcam_die "tiles_dir_must_be_new_or_empty:$TILES_DIR"
+    fi
+
+    if [ -z "$TILES_TOOLS" ]; then
+        if [ -f "$SCRIPT_DIR/tiles-tools/capture_tiles.py" ]; then
+            TILES_TOOLS="$SCRIPT_DIR/tiles-tools"
+        elif [ -f "$SCRIPT_DIR/../fullres/trial-tiles/capture_tiles.py" ]; then
+            TILES_TOOLS="$SCRIPT_DIR/../fullres/trial-tiles"
+        else
+            TILES_TOOLS="$SCRIPT_DIR/tiles-tools"
+        fi
+    fi
+    [ -f "$TILES_TOOLS/capture_tiles.py" ] || rzcam_die "missing_tiles_tools_capture_tiles_py_in:${TILES_TOOLS}"
+
+    if [ -n "$OUT_PATH" ]; then
+        echo "rzcam: NOTE: --tiles auto captures 8 raw tiles on board only; 9152x6944 verification and PNG stitching run on PC (~1.3 GiB peak RAM exceeds board ~800 MiB free RAM after 8 tiles). Ignoring -o '$OUT_PATH' on board." >&2
+    fi
+
+    rzcam_install_traps
+    rzcam_ensure_tiles_ready
+
+    if [ -n "$TILES_DIR" ]; then
+        mkdir -p "$TILES_DIR" || rzcam_die "cannot_create_tiles_dir:$TILES_DIR"
+        _cap_dir="$TILES_DIR"
+    else
+        _cap_dir=$(mktemp -d /tmp/rzcam-tiles.XXXXXX) || rzcam_die mktemp_failed
+    fi
+
+    echo "RZCAM_TILES_DIR=${_cap_dir}"
+    set --
+    if [ -n "$RZCAM_FOCUS" ]; then
+        rzcam_af_preflight
+        if [ "$RZCAM_FOCUS" = autofocus ]; then
+            rzcam_autofocus "$_cap_dir" --exposure "$EXPOSURE" --gain "$GAIN" --skip 1 --tiles-crop medium
+        fi
+        echo "RZCAM_LENS_POSITION=${RZCAM_LENS_POSITION} focus=${RZCAM_FOCUS}"
+        set -- --lens-position "$RZCAM_LENS_POSITION" --focus-source "$RZCAM_FOCUS" --af-tools "$AF_TOOLS"
+    elif [ -n "$RZCAM_NEED_VCM" ]; then
+        set -- --af-tools "$AF_TOOLS"
+    fi
+    python3 "$TILES_TOOLS/capture_tiles.py" capture "$_cap_dir" \
+        --layout "$TILES_LAYOUT" \
+        --exposure "$EXPOSURE" \
+        --gain "$GAIN" \
+        --skip "$SKIP" \
+        --ko-path "$RZCAM_KO" \
+        --ko-build-id "$RZCAM_TILES_KO_BUILD_ID" \
+        "--ko-srcversion=${RZCAM_TILES_KO_SRCV}" "$@" || rzcam_die "tiles_live_capture_failed_inspect:${_cap_dir}"
+
+    # Write atomic SHA256SUMS over all captured artifacts for PC retrieval & reverify-tiles-4x2.ps1 compatibility
+    (
+        cd "$_cap_dir"
+        rm -f SHA256SUMS SHA256SUMS.tmp
+        find . -type f ! -name 'SHA256SUMS*' | LC_ALL=C sort | while IFS= read -r _rel; do
+            sha256sum "$_rel"
+        done > SHA256SUMS.tmp
+        mv -f SHA256SUMS.tmp SHA256SUMS
+    ) || rzcam_die "tiles_sha256sums_failed:${_cap_dir}"
+
+    echo "RZCAM_TILES_STITCH_HOST=pc"
+    echo "RZCAM_OK=1 tool=rzcam-still mode=tiles_auto layout=${TILES_LAYOUT} exposure=${EXPOSURE} gain=${GAIN} skip=${SKIP} tiles_dir=${_cap_dir} stitch_host=pc${RZCAM_FOCUS:+ focus=$RZCAM_FOCUS lens_position=$RZCAM_LENS_POSITION}${RZCAM_LENS_NOTE:+ focus=$RZCAM_LENS_NOTE}"
+    echo "RZCAM_NEXT=Retrieve ${_cap_dir} to PC and run tools/reverify-tiles-4x2.ps1 (or run tools/run-rzcam-tiles-auto.ps1 end-to-end). Reboot board manually before returning to baseline rzcam."
+    exit 0
+fi
+
+[ -n "$OUT_PATH" ] || rzcam_die "output_path_required_use_-o"
+
+case "$AWB" in
+    on|ON) LMX_ENABLE=1; AWB_NORM='on' ;;
+    off|OFF)
+        if [ "$LMX_CUSTOM" = 1 ]; then
+            rzcam_die "cannot_combine_--awb_off_with_--lmx"
+        fi
+        LMX_ENABLE=0
+        AWB_NORM='off'
+        ;;
+    *) rzcam_die "invalid_awb:${AWB}_use_on_or_off" ;;
+esac
+
+rzcam_check_uint quality "$QUALITY"
+[ "$QUALITY" -ge 1 ] && [ "$QUALITY" -le 100 ] || rzcam_die "quality_out_of_range_1_to_100:$QUALITY"
+rzcam_check_gamma "$GAMMA"
+
+_out_lower=$(printf '%s' "$OUT_PATH" | tr '[:upper:]' '[:lower:]')
+if [ "$FORCE_PNG" = 1 ]; then
+    OUT_FMT='png'
+    case "$_out_lower" in
+        *.jpg|*.jpeg)
+            echo "rzcam: WARNING: --png writes PNG data to .jpg/.jpeg filename: $OUT_PATH" >&2 ;;
+    esac
+else
+    case "$_out_lower" in
+        *.png) OUT_FMT='png' ;;
+        *)     OUT_FMT='jpg' ;;
+    esac
+fi
+
+[ -f "$SCRIPT_DIR/rzcam_convert.py" ] || rzcam_die "missing_helper:$SCRIPT_DIR/rzcam_convert.py"
+
+rzcam_check_output_path output "$OUT_PATH"
+if [ -n "$TILES_SPEC" ]; then
+    if [ "$CAPTURE_OPTS_SET" = 1 ]; then
+        rzcam_die "cannot_combine_--tiles_with_live_capture_options"
+    fi
+    [ -f "$TILES_SPEC" ] || rzcam_die "tiles_manifest_missing:${TILES_SPEC}"
+    rzcam_check_uint preview_scale "$PREVIEW_SCALE"
+    [ "$PREVIEW_SCALE" -ge 1 ] && [ "$PREVIEW_SCALE" -le 8 ] || rzcam_die "preview_scale_out_of_range_1_to_8:${PREVIEW_SCALE}"
+    rzcam_check_uint max_overlap_diff "$MAX_OVERLAP_DIFF"
+    [ "$MAX_OVERLAP_DIFF" -le 1023 ] || rzcam_die "max_overlap_diff_out_of_range_0_to_1023:${MAX_OVERLAP_DIFF}"
+    if [ -n "$RAW_OUT" ]; then
+        rzcam_check_output_path raw_out "$RAW_OUT"
+    fi
+    _py_bin=python3
+    python3 -c '' >/dev/null 2>&1 || _py_bin=python
+    if [ -n "$RAW_OUT" ]; then
+        STITCH_OUT=$("$_py_bin" "$SCRIPT_DIR/rzcam_convert.py" stitch-tiles \
+            "$TILES_SPEC" "$OUT_PATH" \
+            --format "$OUT_FMT" --gamma "$GAMMA" --quality "$QUALITY" \
+            --preview-scale "$PREVIEW_SCALE" --max-overlap-diff "$MAX_OVERLAP_DIFF" \
+            --raw-out "$RAW_OUT") || rzcam_die tiles_stitch_failed
+    else
+        STITCH_OUT=$("$_py_bin" "$SCRIPT_DIR/rzcam_convert.py" stitch-tiles \
+            "$TILES_SPEC" "$OUT_PATH" \
+            --format "$OUT_FMT" --gamma "$GAMMA" --quality "$QUALITY" \
+            --preview-scale "$PREVIEW_SCALE" --max-overlap-diff "$MAX_OVERLAP_DIFF") || rzcam_die tiles_stitch_failed
+    fi
+    echo "RZCAM_OK=1 tool=rzcam-still mode=tiles fmt=${OUT_FMT} gamma=${GAMMA} quality=${QUALITY} out=${OUT_PATH}"
+    echo "RZCAM_STATS=${STITCH_OUT}"
+    exit 0
+fi
+
+rzcam_resolve_mode "$MODE_NAME" "$REQ_W" "$REQ_H"
+rzcam_resolve_timing "$EXPOSURE" "$GAIN" "$SKIP" "$VBLANK_IN"
+if [ -n "$RZCAM_FOCUS" ] && { [ "$RZCAM_REQUIRES_KO" != baseline ] || [ "$DO_RMMOD" = 1 ]; }; then
+    rzcam_die "focus_options_not_supported_with_roi-l0_or_--rmmod"
+fi
+if [ "$LMX_ENABLE" = 1 ]; then
+    rzcam_parse_lmx "$LMX_SPEC"
+fi
+
+if [ -n "$KEEP_YUYV" ]; then
+    rzcam_check_output_path keep_yuyv "$KEEP_YUYV"
+fi
+
+rzcam_install_traps
+rzcam_ensure_ready "$DO_RMMOD" 1
+if [ -n "$RZCAM_FOCUS" ]; then
+    rzcam_af_preflight
+    if [ "$RZCAM_FOCUS" = autofocus ]; then
+        rzcam_autofocus "$RZCAM_WORK" --exposure "$EXPOSURE" --gain "$GAIN" --width "$RZCAM_W" --height "$RZCAM_H"
+    fi
+    echo "RZCAM_LENS_POSITION=${RZCAM_LENS_POSITION} focus=${RZCAM_FOCUS}"
+fi
+rzcam_configure_pipeline YUYV "$EXPOSURE" "$GAIN" "$LMX_ENABLE"
+rzcam_capture_one "$SKIP" "$RZCAM_WORK/frame.yuyv"
+
+if [ -n "$KEEP_YUYV" ]; then
+    _yuyv_tmp="${KEEP_YUYV}.rzcam-tmp.$$"
+    cp "$RZCAM_WORK/frame.yuyv" "$_yuyv_tmp" && mv -f "$_yuyv_tmp" "$KEEP_YUYV" || {
+        rm -f "$_yuyv_tmp" 2>/dev/null || true
+        rzcam_die keep_yuyv_copy_failed
+    }
+fi
+
+CONV_OUT=$(python3 "$SCRIPT_DIR/rzcam_convert.py" yuyv2img \
+    "$RZCAM_WORK/frame.yuyv" "$OUT_PATH" \
+    --width "$RZCAM_W" --height "$RZCAM_H" \
+    --format "$OUT_FMT" --gamma "$GAMMA" --quality "$QUALITY") || rzcam_die image_convert_failed
+
+rzcam_maybe_rmmod "$DO_RMMOD"
+
+echo "RZCAM_OK=1 tool=rzcam-still mode=${RZCAM_MODE_ID} size=${RZCAM_W}x${RZCAM_H} fmt=${OUT_FMT} exposure=${EXPOSURE} gain=${GAIN} vblank=${RZCAM_VBLANK} awb=${AWB_NORM} gamma=${GAMMA} quality=${QUALITY} out=${OUT_PATH}${RZCAM_FOCUS:+ focus=$RZCAM_FOCUS lens_position=$RZCAM_LENS_POSITION}${RZCAM_LENS_NOTE:+ focus=$RZCAM_LENS_NOTE}"
+echo "RZCAM_STATS=${CONV_OUT}"

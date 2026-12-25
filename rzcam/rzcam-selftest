@@ -1,0 +1,684 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 realcs79
+#
+# rzcam-selftest: Automated full-feature test runner for rzcam on RZBoard V2L.
+# Verifies actual output image geometry/content/brightness/YUYV-consistency,
+# live V4L2/media-ctl control readback, RAW10 p64 integrity, dmesg kernel health,
+# and exact negative CLI error reasons. Saves all outputs + logs + summary +
+# SHA256SUMS into /tmp/rzcam-selftest.XXXXXX for single-step PC retrieval.
+set -eu
+umask 022
+export PYTHONDONTWRITEBYTECODE=1
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+OUT_DIR=''
+WITH_RMMOD=0
+OFFLINE_CLI_ONLY=0
+SYSFS_MOD_DIR="${RZCAM_SELFTEST_SYSFS_MOD:-/sys/module/arducam_64mp}"
+
+usage() {
+    cat <<'EOF'
+Usage:
+  rzcam-selftest [--out-dir DIR] [--with-rmmod] [--offline-cli-only] [-h|--help]
+
+Options:
+  --out-dir DIR       Write outputs to an existing or new directory (default: mktemp under /tmp)
+  --with-rmmod        Also run a final --rmmod (unbind+rmmod) test (reboot required before next capture)
+  --offline-cli-only  Run non-hardware CLI/error validation tests only (reports PASS_OFFLINE_ONLY)
+  -h, --help          Show this help
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --out-dir)
+            [ "$#" -ge 2 ] || { echo "rzcam-selftest: ERROR: missing --out-dir" >&2; exit 2; }
+            OUT_DIR="$2"; shift 2 ;;
+        --with-rmmod)
+            WITH_RMMOD=1; shift ;;
+        --offline-cli-only)
+            OFFLINE_CLI_ONLY=1; shift ;;
+        -h|--help)
+            usage; exit 0 ;;
+        *)
+            echo "rzcam-selftest: ERROR: unknown option: $1" >&2; exit 2 ;;
+    esac
+done
+
+for f in rzcam-list rzcam-still rzcam-raw rzcam-common.sh rzcam_convert.py; do
+    [ -f "$SCRIPT_DIR/$f" ] || { echo "rzcam-selftest: ERROR: missing $SCRIPT_DIR/$f" >&2; exit 1; }
+done
+
+if [ -n "$OUT_DIR" ]; then
+    mkdir -p "$OUT_DIR"
+else
+    OUT_DIR=$(mktemp -d /tmp/rzcam-selftest.XXXXXX)
+fi
+
+LOG_DIR="$OUT_DIR/logs"
+mkdir -p "$LOG_DIR"
+RESULTS_TSV="$OUT_DIR/results.tsv"
+: > "$RESULTS_TSV"
+
+PASS_CNT=0
+FAIL_CNT=0
+SKIP_CNT=0
+
+if python3 -c '' >/dev/null 2>&1; then
+    PY_BIN=python3
+else
+    PY_BIN=python
+fi
+
+record_result() {
+    _id="$1"
+    _status="$2"
+    _detail="$3"
+    printf '%s\t%s\t%s\n' "$_id" "$_status" "$_detail" >> "$RESULTS_TSV"
+    case "$_status" in
+        PASS) PASS_CNT=$((PASS_CNT + 1)) ;;
+        FAIL) FAIL_CNT=$((FAIL_CNT + 1)) ;;
+        SKIP) SKIP_CNT=$((SKIP_CNT + 1)) ;;
+    esac
+    printf '  [%-4s] %-24s %s\n' "$_status" "$_id" "$_detail"
+}
+
+check_dmesg_delta() {
+    _before_file="$1"
+    _after_file="$2"
+    _delta_file="$3"
+    dmesg > "$_after_file" 2>&1 || return 1
+    _b_lines=$(wc -l < "$_before_file" | tr -d '[:space:]')
+    _a_lines=$(wc -l < "$_after_file" | tr -d '[:space:]')
+    _b_last=$(tail -n 1 "$_before_file" 2>/dev/null || true)
+    _a_last=$(tail -n 1 "$_after_file" 2>/dev/null || true)
+    if [ "$_a_lines" -gt "$_b_lines" ]; then
+        tail -n +"$((_b_lines + 1))" "$_after_file" > "$_delta_file" 2>&1 || true
+    elif [ "$_a_lines" -eq "$_b_lines" ] && [ "$_b_last" = "$_a_last" ]; then
+        : > "$_delta_file"
+    else
+        # Ring buffer wrapped or shrank: inspect last 100 lines and flag rollover
+        echo "DMESG_ROLLOVER" > "$_delta_file"
+        tail -n 100 "$_after_file" >> "$_delta_file" 2>&1 || true
+        return 1
+    fi
+    if grep -Eiq 'CRU retry init|Failed to (empty FIFO|stop AXI bus|allocate scratch buffer)|Failed stop HW|no input signal|FIFO error|AXI error|DMESG_ROLLOVER|\bOops\b|\bBUG:|\bWARNING:|Call trace|Unable to handle kernel' "$_delta_file"; then
+        return 1
+    fi
+    return 0
+}
+
+verify_hw_readback() {
+    _tag="$1"
+    _exp_w="$2"
+    _exp_h="$3"
+    _exp_exp="$4"
+    _exp_gain="$5"
+    _exp_vb="$6"
+    _exp_lmx="$7"
+
+    _vid=$(media-ctl -d /dev/media0 -e "CRU output" 2>/dev/null || true)
+    _sens=$(media-ctl -d /dev/media0 -e "arducam_64mp 0-001a" 2>/dev/null || true)
+    [ -n "$_vid" ] && [ -n "$_sens" ] || { echo "hw_entities_missing"; return 1; }
+
+    media-ctl -d /dev/media0 -p > "$LOG_DIR/${_tag}_media.log" 2>&1 || { echo "media_ctl_failed"; return 1; }
+    grep -A4 'arducam_64mp 0-001a' "$LOG_DIR/${_tag}_media.log" |
+        grep -q "SRGGB10_1X10/${_exp_w}x${_exp_h} field:none" || { echo "sensor_fmt_mismatch"; return 1; }
+    if grep -q -- '-> "CRU output":0 \[ENABLED\]' "$LOG_DIR/${_tag}_media.log"; then
+        echo "link_still_enabled"; return 1
+    fi
+
+    v4l2-ctl -d "$_sens" --get-ctrl=exposure,analogue_gain,vertical_blanking > "$LOG_DIR/${_tag}_sens.log" 2>&1 || { echo "sens_get_ctrl_failed"; return 1; }
+    grep -Fxq "exposure: ${_exp_exp}" "$LOG_DIR/${_tag}_sens.log" || { echo "exposure_rb_mismatch"; return 1; }
+    grep -Fxq "analogue_gain: ${_exp_gain}" "$LOG_DIR/${_tag}_sens.log" || { echo "gain_rb_mismatch"; return 1; }
+    grep -Fxq "vertical_blanking: ${_exp_vb}" "$LOG_DIR/${_tag}_sens.log" || { echo "vblank_rb_mismatch"; return 1; }
+
+    v4l2-ctl -d "$_vid" --get-ctrl=min_number_of_capture_buffers,linear_matrix_processing_enable > "$LOG_DIR/${_tag}_cru.log" 2>&1 || { echo "cru_get_ctrl_failed"; return 1; }
+    grep -Fxq "min_number_of_capture_buffers: 4" "$LOG_DIR/${_tag}_cru.log" || { echo "hw_slots_rb_mismatch"; return 1; }
+    grep -Fxq "linear_matrix_processing_enable: ${_exp_lmx}" "$LOG_DIR/${_tag}_cru.log" || { echo "lmx_rb_mismatch"; return 1; }
+    return 0
+}
+
+verify_ok_tokens() {
+    _log="$1"
+    shift
+    grep -q '^RZCAM_OK=1 ' "$_log" || { echo "missing_RZCAM_OK"; return 1; }
+    for _tok in "$@"; do
+        grep -Fq "$_tok" "$_log" || { echo "missing_token:${_tok}"; return 1; }
+    done
+    return 0
+}
+
+verify_image_file() {
+    _img_path="$1"
+    _exp_w="$2"
+    _exp_h="$3"
+    _exp_fmt="$4"
+    "$PY_BIN" - "$_img_path" "$_exp_w" "$_exp_h" "$_exp_fmt" <<'PY'
+import sys
+from pathlib import Path
+import cv2
+
+p = Path(sys.argv[1])
+ew, eh, fmt = int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+if not p.is_file():
+    raise SystemExit("file_missing")
+data = p.read_bytes()
+if fmt == "png":
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise SystemExit("bad_png_magic")
+elif fmt == "jpg":
+    if not data.startswith(b"\xff\xd8"):
+        raise SystemExit("bad_jpg_magic")
+img = cv2.imread(str(p), cv2.IMREAD_COLOR)
+if img is None:
+    raise SystemExit("cv2_decode_failed")
+h, w, c = img.shape
+if (w, h, c) != (ew, eh, 3):
+    raise SystemExit("shape_mismatch:%dx%dx%d!=%dx%dx3" % (w, h, c, ew, eh))
+if int(img.max()) == int(img.min()):
+    raise SystemExit("flat_image")
+print("bytes=%d shape=%dx%d mean=%.2f" % (len(data), w, h, float(img.mean())))
+PY
+}
+
+verify_t08_dimmer_than_t03() {
+    _t03_img="$1"
+    _t08_img="$2"
+    "$PY_BIN" - "$_t03_img" "$_t08_img" <<'PY'
+import sys
+import cv2
+
+a = cv2.imread(sys.argv[1], cv2.IMREAD_COLOR)
+b = cv2.imread(sys.argv[2], cv2.IMREAD_COLOR)
+if a is None or b is None:
+    raise SystemExit("imread_failed")
+ma = float(a.mean())
+mb = float(b.mean())
+if not (mb < ma * 0.90):
+    raise SystemExit("exposure_gain_not_reflected:t08_mean=%.2f_not_below_0.90*t03_mean=%.2f" % (mb, ma))
+print("t03_mean=%.2f t08_mean=%.2f ratio=%.3f" % (ma, mb, mb / max(ma, 1e-6)))
+PY
+}
+
+verify_t09a_awb_color_diff() {
+    _t03_img="$1"
+    _t09a_img="$2"
+    "$PY_BIN" - "$_t03_img" "$_t09a_img" <<'PY'
+import sys
+import cv2
+
+t03 = cv2.imread(sys.argv[1], cv2.IMREAD_COLOR)
+t09a = cv2.imread(sys.argv[2], cv2.IMREAD_COLOR)
+if t03 is None or t09a is None:
+    raise SystemExit("imread_failed")
+r03, g03, b03 = max(1.0, float(t03[:, :, 2].mean())), max(1.0, float(t03[:, :, 1].mean())), max(1.0, float(t03[:, :, 0].mean()))
+r09, g09, b09 = max(1.0, float(t09a[:, :, 2].mean())), max(1.0, float(t09a[:, :, 1].mean())), max(1.0, float(t09a[:, :, 0].mean()))
+gr_delta = abs((g09 / r09) - (g03 / r03))
+gb_delta = abs((g09 / b09) - (g03 / b03))
+# Both captures use gamma=2.2; disabling LMX WB must visibly shift G/R or G/B color ratio.
+if gr_delta < 0.05 and gb_delta < 0.05:
+    raise SystemExit("awb_off_not_reflected_in_color_ratio:gr_delta=%.3f,gb_delta=%.3f" % (gr_delta, gb_delta))
+print("gr_delta=%.3f gb_delta=%.3f" % (gr_delta, gb_delta))
+PY
+}
+
+verify_t09b_linear_yuyv_consistency() {
+    _t09a_img="$1"
+    _t09b_img="$2"
+    _t09b_yuyv="$3"
+    "$PY_BIN" - "$_t09a_img" "$_t09b_img" "$_t09b_yuyv" <<'PY'
+import sys
+from pathlib import Path
+import cv2
+import numpy as np
+
+t09a = cv2.imread(sys.argv[1], cv2.IMREAD_COLOR)
+t09b = cv2.imread(sys.argv[2], cv2.IMREAD_COLOR)
+yuyv_b = Path(sys.argv[3]).read_bytes()
+if t09a is None or t09b is None:
+    raise SystemExit("imread_failed")
+if len(yuyv_b) != 2312 * 1736 * 2:
+    raise SystemExit("yuyv_size_mismatch:%d" % len(yuyv_b))
+yuyv = np.frombuffer(yuyv_b, dtype=np.uint8).reshape((1736, 2312, 2))
+y_plane = yuyv[:, :, 0]
+if int(y_plane.max()) == int(y_plane.min()) or float(y_plane.std()) < 0.5:
+    raise SystemExit("yuyv_zero_or_flat")
+bgr_from_yuyv = cv2.cvtColor(yuyv, cv2.COLOR_YUV2BGR_YUY2)
+jpg_vs_yuyv = float(np.abs(t09b.astype(np.float32) - bgr_from_yuyv.astype(np.float32)).mean())
+if jpg_vs_yuyv > 12.0:
+    raise SystemExit("yuyv_jpg_mismatch:mad=%.2f" % jpg_vs_yuyv)
+# Both T09a and T09b use awb=off; gamma=1.0 (T09b) must differ clearly in brightness from gamma=2.2 (T09a).
+diff_gamma = float(np.abs(t09b.astype(np.float32) - t09a.astype(np.float32)).mean())
+if diff_gamma < 5.0:
+    raise SystemExit("gamma_1_not_reflected:mad_vs_gamma22=%.2f" % diff_gamma)
+print("yuyv_vs_jpg_mad=%.2f gamma_diff=%.2f" % (jpg_vs_yuyv, diff_gamma))
+PY
+}
+
+verify_raw_pair() {
+    _raw_path="$1"
+    _meta_path="$2"
+    _exp_w="$3"
+    _exp_h="$4"
+    _exp_vb="$5"
+    "$PY_BIN" - "$_raw_path" "$_meta_path" "$_exp_w" "$_exp_h" "$_exp_vb" <<'PY'
+import array, hashlib, json, struct, sys
+from pathlib import Path
+
+rp, mp = Path(sys.argv[1]), Path(sys.argv[2])
+ew, eh = int(sys.argv[3]), int(sys.argv[4])
+evb = int(sys.argv[5]) if sys.argv[5] else None
+if not rp.is_file() or not mp.is_file():
+    raise SystemExit("raw_or_meta_missing")
+raw_bytes = rp.read_bytes()
+exp_size = ew * eh * 2
+if len(raw_bytes) != exp_size:
+    raise SystemExit("raw_size:%d!=%d" % (len(raw_bytes), exp_size))
+# Independent stdlib-only CRU p64_continuous verification (does NOT import rzcam_convert.py)
+npix = ew * eh
+packed_words = (npix + 5) // 6
+axi_words = ((packed_words + 1) // 2) * 2
+axi_bytes = axi_words * 8
+words = array.array("Q")
+words.frombytes(raw_bytes[:axi_bytes])
+if sys.byteorder != "little":
+    words.byteswap()
+if any((w >> 60) != 0 for w in words):
+    raise SystemExit("independent_p64_top4_nonzero")
+if any(raw_bytes[axi_bytes:]):
+    raise SystemExit("independent_p64_tail_nonzero")
+# Spot-check stride across frame with struct.unpack_from for non-flat contrast
+step = max(1, packed_words // 2000)
+pmin, pmax = 1023, 0
+for wi in range(0, packed_words, step):
+    q = struct.unpack_from("<Q", raw_bytes, wi * 8)[0]
+    for k in range(6):
+        v = (q >> (10 * k)) & 0x3FF
+        if v < pmin:
+            pmin = v
+        if v > pmax:
+            pmax = v
+if pmax == pmin:
+    raise SystemExit("independent_raw_flat_or_zero")
+meta = json.loads(mp.read_text(encoding="utf-8"))
+if meta.get("width") != ew or meta.get("height") != eh:
+    raise SystemExit("meta_dim_mismatch")
+if meta.get("packing", {}).get("layout") != "CRU-RAW10-P64-CONT":
+    raise SystemExit("meta_layout_mismatch")
+if meta.get("packing", {}).get("top4_nonzero") != 0 or meta.get("packing", {}).get("tail_nonzero") != 0:
+    raise SystemExit("meta_p64_integrity_nonzero")
+sha = hashlib.sha256(raw_bytes).hexdigest()
+if meta.get("raw_sha256") != sha:
+    raise SystemExit("meta_sha_mismatch")
+if evb is not None and meta.get("controls", {}).get("vertical_blanking") != evb:
+    raise SystemExit("meta_vblank:%s!=%d" % (meta.get("controls", {}).get("vertical_blanking"), evb))
+print("bytes=%d sampled_min=%d sampled_max=%d meta_mean=%.2f" % (len(raw_bytes), pmin, pmax, float(meta.get("signal_stats", {}).get("mean", 0))))
+PY
+}
+
+echo "RZCAM_SELFTEST_DIR=$OUT_DIR"
+echo "Running rzcam-selftest (offline_cli_only=${OFFLINE_CLI_ONLY}, with_rmmod=${WITH_RMMOD})..."
+
+# T01: rzcam-list text output
+if sh "$SCRIPT_DIR/rzcam-list" > "$LOG_DIR/T01_list_text.log" 2>&1 &&
+   grep -q '2312x1736' "$LOG_DIR/T01_list_text.log" &&
+   grep -q '1920x1080' "$LOG_DIR/T01_list_text.log" &&
+   grep -q '1280x720' "$LOG_DIR/T01_list_text.log" &&
+   grep -q 'max_width=2800' "$LOG_DIR/T01_list_text.log"; then
+    record_result T01_list_text PASS "all supported modes and CRU limit listed"
+else
+    record_result T01_list_text FAIL "see logs/T01_list_text.log"
+fi
+
+# T02: rzcam-list --json
+if sh "$SCRIPT_DIR/rzcam-list" --json > "$LOG_DIR/T02_list_json.log" 2>&1 &&
+   "$PY_BIN" - "$LOG_DIR/T02_list_json.log" <<'PY' >/dev/null 2>&1
+import json, sys
+d = json.loads(open(sys.argv[1], encoding="utf-8").read())
+modes = d["modes"]
+assert len(modes) == 6
+assert sum(1 for m in modes if m["cru_compatible"]) == 3
+assert sum(1 for m in modes if not m["cru_compatible"]) == 3
+PY
+then
+    record_result T02_list_json PASS "6 modes (3 compatible, 3 unsupported) valid JSON"
+else
+    record_result T02_list_json FAIL "see logs/T02_list_json.log"
+fi
+
+# T13: Unsupported 4K width > 2800
+if sh "$SCRIPT_DIR/rzcam-still" -o "$OUT_DIR/err_4k.jpg" --width 3840 --height 2160 > "$LOG_DIR/T13_err_4k.log" 2>&1; then
+    record_result T13_err_4k_width FAIL "unexpectedly succeeded for 3840x2160"
+elif grep -q 'max_width_2800' "$LOG_DIR/T13_err_4k.log" && [ ! -e "$OUT_DIR/err_4k.jpg" ]; then
+    record_result T13_err_4k_width PASS "rejected 3840x2160 (CRU max_width 2800)"
+else
+    record_result T13_err_4k_width FAIL "wrong error or stray file; see logs/T13_err_4k.log"
+fi
+
+# T14: Unsupported 64MP mode on rzcam-raw
+if sh "$SCRIPT_DIR/rzcam-raw" -o "$OUT_DIR/err_64mp.raw" --width 9152 --height 6944 > "$LOG_DIR/T14_err_64mp.log" 2>&1; then
+    record_result T14_err_64mp_raw FAIL "unexpectedly succeeded for 9152x6944"
+elif grep -q 'max_width_2800' "$LOG_DIR/T14_err_64mp.log" && [ ! -e "$OUT_DIR/err_64mp.raw" ]; then
+    record_result T14_err_64mp_raw PASS "rejected 9152x6944 (CRU max_width 2800)"
+else
+    record_result T14_err_64mp_raw FAIL "see logs/T14_err_64mp.log"
+fi
+
+# T15: Invalid CLI arguments (11 subcases, each checked for exact expected error reason)
+BAD_OK=1
+BAD_CNT=0
+: > "$LOG_DIR/T15_err_bad_args.log"
+for subcase in \
+    "still_no_out|rzcam-still||Usage:" \
+    "still_unknown_opt|rzcam-still|-o $OUT_DIR/e.jpg --bogus|unknown_option:--bogus" \
+    "still_bad_gain|rzcam-still|-o $OUT_DIR/e.jpg --gain 9999|gain_out_of_range_0_to_1008:9999" \
+    "still_bad_exp|rzcam-still|-o $OUT_DIR/e.jpg --exposure 1|exposure_out_of_range_" \
+    "still_long_exp|rzcam-still|-o $OUT_DIR/e.jpg --exposure 30000|cru_350ms_guard:30000" \
+    "still_octal_exp|rzcam-still|-o $OUT_DIR/e.jpg --exposure 0900|invalid_exposure:0900" \
+    "still_bad_awb|rzcam-still|-o $OUT_DIR/e.jpg --awb maybe|invalid_awb:maybe" \
+    "still_bad_gamma|rzcam-still|-o $OUT_DIR/e.jpg --gamma abc|invalid_gamma" \
+    "still_mode_and_wh|rzcam-still|-o $OUT_DIR/e.jpg --mode 720p --width 1280 --height 720|use_either_mode_or_width_height_not_both" \
+    "still_dir_out|rzcam-still|-o $OUT_DIR/|output_path_is_directory" \
+    "still_missing_parent|rzcam-still|-o $OUT_DIR/no_such_dir/e.jpg|output_parent_dir_missing" \
+    "still_tiles_bad_layout|rzcam-still|--tiles auto --tiles-layout bogus|unsupported_tiles_layout:bogus" \
+    "still_tiles_bad_exp|rzcam-still|--tiles auto --exposure 9999|tiles_exposure_out_of_range_9_to_6982:9999" \
+    "still_tiles_mix_opt|rzcam-still|--tiles auto --mode 720p|cannot_combine_--tiles_auto_with_baseline_option:--mode" \
+    "still_bad_lens|rzcam-still|-o $OUT_DIR/e.jpg --lens-position 1024|lens_position_out_of_range_0_to_1023:1024" \
+    "still_two_focus|rzcam-still|--tiles auto --lens-position 448 --autofocus|use_one_of_--lens-position_or_--autofocus_once" \
+    "still_focus_rmmod|rzcam-still|-o $OUT_DIR/e.jpg --autofocus --rmmod|focus_options_not_supported_with_roi-l0_or_--rmmod" \
+    "still_tiles_missing_mf|rzcam-still|-o $OUT_DIR/e.jpg --tiles $OUT_DIR/no_such.json|tiles_manifest_missing"; do
+    BAD_CNT=$((BAD_CNT + 1))
+    sc_name=${subcase%%|*}
+    sc_r1=${subcase#*|}
+    sc_bin=${sc_r1%%|*}
+    sc_r2=${sc_r1#*|}
+    sc_args=${sc_r2%%|*}
+    sc_expect=${sc_r2#*|}
+    sc_log="$LOG_DIR/T15_${sc_name}.log"
+    if [ -n "$sc_args" ]; then
+        # shellcheck disable=SC2086
+        if sh "$SCRIPT_DIR/$sc_bin" $sc_args > "$sc_log" 2>&1; then
+            BAD_OK=0
+            printf 'UNEXPECTED_PASS:%s\n' "$sc_name" >> "$LOG_DIR/T15_err_bad_args.log"
+        elif ! grep -Fq "$sc_expect" "$sc_log"; then
+            BAD_OK=0
+            printf 'WRONG_ERROR:%s expected=%s\n' "$sc_name" "$sc_expect" >> "$LOG_DIR/T15_err_bad_args.log"
+            cat "$sc_log" >> "$LOG_DIR/T15_err_bad_args.log"
+        fi
+    else
+        if sh "$SCRIPT_DIR/$sc_bin" > "$sc_log" 2>&1; then
+            BAD_OK=0
+            printf 'UNEXPECTED_PASS:%s\n' "$sc_name" >> "$LOG_DIR/T15_err_bad_args.log"
+        elif ! grep -Fq "$sc_expect" "$sc_log"; then
+            BAD_OK=0
+            printf 'WRONG_ERROR:%s expected=%s\n' "$sc_name" "$sc_expect" >> "$LOG_DIR/T15_err_bad_args.log"
+            cat "$sc_log" >> "$LOG_DIR/T15_err_bad_args.log"
+        fi
+    fi
+done
+if [ "$BAD_OK" = 1 ] && [ ! -e "$OUT_DIR/e.jpg" ]; then
+    record_result T15_err_bad_args PASS "all ${BAD_CNT} invalid CLI cases rejected with exact expected errors"
+else
+    record_result T15_err_bad_args FAIL "see logs/T15_err_bad_args.log"
+fi
+
+if [ "$OFFLINE_CLI_ONLY" = 0 ]; then
+    MOD_AT_START='LOADED'
+    if [ ! -d "$SYSFS_MOD_DIR" ]; then
+        MOD_AT_START='UNLOADED'
+    fi
+    echo "MODULE_AT_START=$MOD_AT_START" > "$OUT_DIR/env.txt"
+    uname -r >> "$OUT_DIR/env.txt" 2>&1 || true
+    dmesg > "$LOG_DIR/dmesg_start.txt" 2>&1 || true
+
+    # T03a / T03b: First capture (auto-insmod check + default 2312x1736 JPG)
+    dmesg > "$LOG_DIR/T03_dmesg_pre.txt" 2>&1 || true
+    if sh "$SCRIPT_DIR/rzcam-still" -o "$OUT_DIR/01_2312x1736_default.jpg" > "$LOG_DIR/T03_still_2312.log" 2>&1 &&
+       verify_ok_tokens "$LOG_DIR/T03_still_2312.log" "mode=full4x4" "size=2312x1736" "fmt=jpg" "exposure=1200" "gain=896" "vblank=545" "awb=on" "gamma=2.2" >/dev/null &&
+       _info=$(verify_image_file "$OUT_DIR/01_2312x1736_default.jpg" 2312 1736 jpg 2>&1) &&
+       verify_hw_readback T03 2312 1736 1200 896 545 1 >/dev/null &&
+       check_dmesg_delta "$LOG_DIR/T03_dmesg_pre.txt" "$LOG_DIR/T03_dmesg_post.txt" "$LOG_DIR/T03_dmesg_delta.txt"; then
+        record_result T03b_still_2312_default PASS "${_info}"
+    else
+        record_result T03b_still_2312_default FAIL "see logs/T03_*.log"
+    fi
+
+    if [ "$MOD_AT_START" = 'UNLOADED' ]; then
+        if [ -d "$SYSFS_MOD_DIR" ]; then
+            record_result T03a_auto_insmod PASS "auto-loaded arducam_64mp from clean unloaded state"
+        else
+            record_result T03a_auto_insmod FAIL "module still unloaded after T03b"
+        fi
+    else
+        record_result T03a_auto_insmod SKIP "module was already loaded before selftest (reboot to test cold insmod)"
+    fi
+
+    # T04: Same-boot switch -> 1920x1080 (--mode 1080p)
+    dmesg > "$LOG_DIR/T04_dmesg_pre.txt" 2>&1 || true
+    if sh "$SCRIPT_DIR/rzcam-still" -o "$OUT_DIR/02_1920x1080_mode.jpg" --mode 1080p > "$LOG_DIR/T04_still_1080p.log" 2>&1 &&
+       verify_ok_tokens "$LOG_DIR/T04_still_1080p.log" "mode=1080p" "size=1920x1080" "exposure=1200" "gain=896" "vblank=318" >/dev/null &&
+       _info=$(verify_image_file "$OUT_DIR/02_1920x1080_mode.jpg" 1920 1080 jpg 2>&1) &&
+       verify_hw_readback T04 1920 1080 1200 896 318 1 >/dev/null &&
+       check_dmesg_delta "$LOG_DIR/T04_dmesg_pre.txt" "$LOG_DIR/T04_dmesg_post.txt" "$LOG_DIR/T04_dmesg_delta.txt"; then
+        record_result T04_still_1080p_mode PASS "$_info"
+    else
+        record_result T04_still_1080p_mode FAIL "see logs/T04_*.log"
+    fi
+
+    # T05: Same-boot switch -> 1280x720 (--mode 720p, auto vblank=528 for exp=1200)
+    dmesg > "$LOG_DIR/T05_dmesg_pre.txt" 2>&1 || true
+    if sh "$SCRIPT_DIR/rzcam-still" -o "$OUT_DIR/03_1280x720_mode.jpg" --mode 720p > "$LOG_DIR/T05_still_720p.log" 2>&1 &&
+       verify_ok_tokens "$LOG_DIR/T05_still_720p.log" "mode=720p" "size=1280x720" "exposure=1200" "gain=896" "vblank=528" >/dev/null &&
+       _info=$(verify_image_file "$OUT_DIR/03_1280x720_mode.jpg" 1280 720 jpg 2>&1) &&
+       verify_hw_readback T05 1280 720 1200 896 528 1 >/dev/null &&
+       check_dmesg_delta "$LOG_DIR/T05_dmesg_pre.txt" "$LOG_DIR/T05_dmesg_post.txt" "$LOG_DIR/T05_dmesg_delta.txt"; then
+        record_result T05_still_720p_mode PASS "$_info"
+    else
+        record_result T05_still_720p_mode FAIL "see logs/T05_*.log"
+    fi
+
+    # T06: Explicit --width/--height back to 2312x1736
+    dmesg > "$LOG_DIR/T06_dmesg_pre.txt" 2>&1 || true
+    if sh "$SCRIPT_DIR/rzcam-still" -o "$OUT_DIR/04_2312x1736_wh.jpg" --width 2312 --height 1736 > "$LOG_DIR/T06_still_wh.log" 2>&1 &&
+       verify_ok_tokens "$LOG_DIR/T06_still_wh.log" "size=2312x1736" "exposure=1200" "gain=896" "vblank=545" >/dev/null &&
+       _info=$(verify_image_file "$OUT_DIR/04_2312x1736_wh.jpg" 2312 1736 jpg 2>&1) &&
+       verify_hw_readback T06 2312 1736 1200 896 545 1 >/dev/null &&
+       check_dmesg_delta "$LOG_DIR/T06_dmesg_pre.txt" "$LOG_DIR/T06_dmesg_post.txt" "$LOG_DIR/T06_dmesg_delta.txt"; then
+        record_result T06_still_wh_explicit PASS "$_info"
+    else
+        record_result T06_still_wh_explicit FAIL "see logs/T06_*.log"
+    fi
+
+    # T07: PNG output (--png)
+    dmesg > "$LOG_DIR/T07_dmesg_pre.txt" 2>&1 || true
+    if sh "$SCRIPT_DIR/rzcam-still" -o "$OUT_DIR/05_2312x1736.png" --png > "$LOG_DIR/T07_still_png.log" 2>&1 &&
+       verify_ok_tokens "$LOG_DIR/T07_still_png.log" "fmt=png" "size=2312x1736" >/dev/null &&
+       _info=$(verify_image_file "$OUT_DIR/05_2312x1736.png" 2312 1736 png 2>&1) &&
+       verify_hw_readback T07 2312 1736 1200 896 545 1 >/dev/null &&
+       check_dmesg_delta "$LOG_DIR/T07_dmesg_pre.txt" "$LOG_DIR/T07_dmesg_post.txt" "$LOG_DIR/T07_dmesg_delta.txt"; then
+        record_result T07_still_png PASS "$_info"
+    else
+        record_result T07_still_png FAIL "see logs/T07_*.log"
+    fi
+
+    # T08: Custom --exposure, --gain, --quality + actual brightness drop vs T03b
+    dmesg > "$LOG_DIR/T08_dmesg_pre.txt" 2>&1 || true
+    if sh "$SCRIPT_DIR/rzcam-still" -o "$OUT_DIR/06_exp600_gain512.jpg" --exposure 600 --gain 512 --quality 85 > "$LOG_DIR/T08_still_exp_gain.log" 2>&1 &&
+       verify_ok_tokens "$LOG_DIR/T08_still_exp_gain.log" "exposure=600" "gain=512" "quality=85" >/dev/null &&
+       _info=$(verify_image_file "$OUT_DIR/06_exp600_gain512.jpg" 2312 1736 jpg 2>&1) &&
+       verify_hw_readback T08 2312 1736 600 512 545 1 >/dev/null &&
+       _cmp=$(verify_t08_dimmer_than_t03 "$OUT_DIR/01_2312x1736_default.jpg" "$OUT_DIR/06_exp600_gain512.jpg" 2>&1) &&
+       check_dmesg_delta "$LOG_DIR/T08_dmesg_pre.txt" "$LOG_DIR/T08_dmesg_post.txt" "$LOG_DIR/T08_dmesg_delta.txt"; then
+        record_result T08_still_exp_gain PASS "${_info} ${_cmp}"
+    else
+        record_result T08_still_exp_gain FAIL "see logs/T08_*.log"
+    fi
+
+    # T08b: Long exposure within 350 ms guard (--exposure 15000, ~220 ms period, check dmesg for CRU retry)
+    dmesg > "$LOG_DIR/T08b_dmesg_pre.txt" 2>&1 || true
+    if sh "$SCRIPT_DIR/rzcam-still" -o "$OUT_DIR/06b_long_exp15000.jpg" --exposure 15000 --gain 0 > "$LOG_DIR/T08b_still_long_exp.log" 2>&1 &&
+       verify_ok_tokens "$LOG_DIR/T08b_still_long_exp.log" "exposure=15000" "gain=0" "vblank=13312" >/dev/null &&
+       _info=$(verify_image_file "$OUT_DIR/06b_long_exp15000.jpg" 2312 1736 jpg 2>&1) &&
+       verify_hw_readback T08b 2312 1736 15000 0 13312 1 >/dev/null &&
+       check_dmesg_delta "$LOG_DIR/T08b_dmesg_pre.txt" "$LOG_DIR/T08b_dmesg_post.txt" "$LOG_DIR/T08b_dmesg_delta.txt"; then
+        record_result T08b_still_long_exp PASS "$_info"
+    else
+        record_result T08b_still_long_exp FAIL "see logs/T08b_*.log"
+    fi
+
+    # T09a: --awb off ONLY (same gamma=2.2 as T03b) -> verifies AWB off actually shifts G/R or G/B color ratio
+    dmesg > "$LOG_DIR/T09a_dmesg_pre.txt" 2>&1 || true
+    if sh "$SCRIPT_DIR/rzcam-still" -o "$OUT_DIR/07a_awb_off_g22.jpg" --awb off > "$LOG_DIR/T09a_still_awb_off.log" 2>&1 &&
+       verify_ok_tokens "$LOG_DIR/T09a_still_awb_off.log" "awb=off" "gamma=2.2" >/dev/null &&
+       _info=$(verify_image_file "$OUT_DIR/07a_awb_off_g22.jpg" 2312 1736 jpg 2>&1) &&
+       verify_hw_readback T09a 2312 1736 1200 896 545 0 >/dev/null &&
+       _col=$(verify_t09a_awb_color_diff "$OUT_DIR/01_2312x1736_default.jpg" "$OUT_DIR/07a_awb_off_g22.jpg" 2>&1) &&
+       check_dmesg_delta "$LOG_DIR/T09a_dmesg_pre.txt" "$LOG_DIR/T09a_dmesg_post.txt" "$LOG_DIR/T09a_dmesg_delta.txt"; then
+        record_result T09a_still_awb_off PASS "${_info} ${_col}"
+    else
+        record_result T09a_still_awb_off FAIL "see logs/T09a_*.log"
+    fi
+
+    # T09b: --awb off --gamma 1.0 --keep-yuyv -> verifies YUYV non-flat, YUYV<->JPG match, and gamma=1.0 diff vs T09a
+    dmesg > "$LOG_DIR/T09b_dmesg_pre.txt" 2>&1 || true
+    if sh "$SCRIPT_DIR/rzcam-still" -o "$OUT_DIR/07b_awb_off_linear.jpg" --awb off --gamma 1.0 --keep-yuyv "$OUT_DIR/07b_awb_off.yuyv" > "$LOG_DIR/T09b_still_linear.log" 2>&1 &&
+       verify_ok_tokens "$LOG_DIR/T09b_still_linear.log" "awb=off" "gamma=1.0" >/dev/null &&
+       _info=$(verify_image_file "$OUT_DIR/07b_awb_off_linear.jpg" 2312 1736 jpg 2>&1) &&
+       verify_hw_readback T09b 2312 1736 1200 896 545 0 >/dev/null &&
+       _cons=$(verify_t09b_linear_yuyv_consistency "$OUT_DIR/07a_awb_off_g22.jpg" "$OUT_DIR/07b_awb_off_linear.jpg" "$OUT_DIR/07b_awb_off.yuyv" 2>&1) &&
+       check_dmesg_delta "$LOG_DIR/T09b_dmesg_pre.txt" "$LOG_DIR/T09b_dmesg_post.txt" "$LOG_DIR/T09b_dmesg_delta.txt"; then
+        record_result T09b_still_linear_yuyv PASS "${_info} ${_cons}"
+    else
+        record_result T09b_still_linear_yuyv FAIL "see logs/T09b_*.log"
+    fi
+
+    # T10: rzcam-raw 2312x1736
+    dmesg > "$LOG_DIR/T10_dmesg_pre.txt" 2>&1 || true
+    if sh "$SCRIPT_DIR/rzcam-raw" -o "$OUT_DIR/08_2312x1736.raw" > "$LOG_DIR/T10_raw_2312.log" 2>&1 &&
+       verify_ok_tokens "$LOG_DIR/T10_raw_2312.log" "tool=rzcam-raw" "size=2312x1736" "fmt=RG10" >/dev/null &&
+       _info=$(verify_raw_pair "$OUT_DIR/08_2312x1736.raw" "$OUT_DIR/08_2312x1736.raw.json" 2312 1736 545 2>&1) &&
+       verify_hw_readback T10 2312 1736 1200 896 545 0 >/dev/null &&
+       check_dmesg_delta "$LOG_DIR/T10_dmesg_pre.txt" "$LOG_DIR/T10_dmesg_post.txt" "$LOG_DIR/T10_dmesg_delta.txt"; then
+        record_result T10_raw_2312 PASS "$_info"
+    else
+        record_result T10_raw_2312 FAIL "see logs/T10_*.log"
+    fi
+
+    # T11: rzcam-raw 1920x1080
+    dmesg > "$LOG_DIR/T11_dmesg_pre.txt" 2>&1 || true
+    if sh "$SCRIPT_DIR/rzcam-raw" -o "$OUT_DIR/09_1920x1080.raw" --width 1920 --height 1080 > "$LOG_DIR/T11_raw_1080p.log" 2>&1 &&
+       verify_ok_tokens "$LOG_DIR/T11_raw_1080p.log" "tool=rzcam-raw" "size=1920x1080" "fmt=RG10" >/dev/null &&
+       _info=$(verify_raw_pair "$OUT_DIR/09_1920x1080.raw" "$OUT_DIR/09_1920x1080.raw.json" 1920 1080 318 2>&1) &&
+       verify_hw_readback T11 1920 1080 1200 896 318 0 >/dev/null &&
+       check_dmesg_delta "$LOG_DIR/T11_dmesg_pre.txt" "$LOG_DIR/T11_dmesg_post.txt" "$LOG_DIR/T11_dmesg_delta.txt"; then
+        record_result T11_raw_1080p PASS "$_info"
+    else
+        record_result T11_raw_1080p FAIL "see logs/T11_*.log"
+    fi
+
+    # T12: rzcam-raw 1280x720 (exposure=900 -> default vblank=264)
+    dmesg > "$LOG_DIR/T12_dmesg_pre.txt" 2>&1 || true
+    if sh "$SCRIPT_DIR/rzcam-raw" -o "$OUT_DIR/10_1280x720.raw" --width 1280 --height 720 --exposure 900 --gain 896 > "$LOG_DIR/T12_raw_720p.log" 2>&1 &&
+       verify_ok_tokens "$LOG_DIR/T12_raw_720p.log" "tool=rzcam-raw" "size=1280x720" "exposure=900" "vblank=264" >/dev/null &&
+       _info=$(verify_raw_pair "$OUT_DIR/10_1280x720.raw" "$OUT_DIR/10_1280x720.raw.json" 1280 720 264 2>&1) &&
+       verify_hw_readback T12 1280 720 900 896 264 0 >/dev/null &&
+       check_dmesg_delta "$LOG_DIR/T12_dmesg_pre.txt" "$LOG_DIR/T12_dmesg_post.txt" "$LOG_DIR/T12_dmesg_delta.txt"; then
+        record_result T12_raw_720p PASS "$_info"
+    else
+        record_result T12_raw_720p FAIL "see logs/T12_*.log"
+    fi
+
+    # T16a: Verify media link is disabled and module remains loaded
+    if media-ctl -d /dev/media0 -p > "$LOG_DIR/T16_media_after.log" 2>&1 &&
+       [ "$(grep -c -- '-> "CRU output":0 \[' "$LOG_DIR/T16_media_after.log" || true)" -eq 4 ] &&
+       ! grep -q -- '-> "CRU output":0 \[ENABLED\]' "$LOG_DIR/T16_media_after.log" &&
+       [ -d "$SYSFS_MOD_DIR" ]; then
+        record_result T16a_link_and_module PASS "4 CRU links, 0 ENABLED, module kept loaded"
+    else
+        record_result T16a_link_and_module FAIL "see logs/T16_media_after.log"
+    fi
+
+    # T16b: Full-run dmesg health check
+    if check_dmesg_delta "$LOG_DIR/dmesg_start.txt" "$LOG_DIR/dmesg_end.txt" "$LOG_DIR/dmesg_full_delta.txt"; then
+        record_result T16b_dmesg_clean PASS "zero CRU retry/FIFO/AXI/stop errors in full dmesg delta"
+    else
+        record_result T16b_dmesg_clean FAIL "kernel CRU errors detected; see logs/dmesg_full_delta.txt"
+    fi
+
+    # T17: Optional --rmmod check
+    if [ "$WITH_RMMOD" = 1 ]; then
+        if sh "$SCRIPT_DIR/rzcam-still" -o "$OUT_DIR/11_rmmod.jpg" --mode 720p --rmmod > "$LOG_DIR/T17_rmmod.log" 2>&1 &&
+           _info=$(verify_image_file "$OUT_DIR/11_rmmod.jpg" 1280 720 jpg 2>&1) &&
+           [ ! -d "$SYSFS_MOD_DIR" ]; then
+            record_result T17_rmmod PASS "module unloaded; ${_info}"
+        else
+            record_result T17_rmmod FAIL "see logs/T17_rmmod.log"
+        fi
+    else
+        record_result T17_rmmod SKIP "pass --with-rmmod to test unbind+rmmod (reboot required before next capture)"
+    fi
+fi
+
+if [ "$FAIL_CNT" -gt 0 ]; then
+    OVERALL='FAIL'
+elif [ "$OFFLINE_CLI_ONLY" = 1 ]; then
+    OVERALL='PASS_OFFLINE_ONLY'
+else
+    OVERALL='PASS'
+fi
+
+# Generate summary.txt, summary.json, and SHA256SUMS
+"$PY_BIN" - "$OUT_DIR" "$RESULTS_TSV" "$PASS_CNT" "$FAIL_CNT" "$SKIP_CNT" "$OVERALL" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+out_dir = Path(sys.argv[1])
+tsv = Path(sys.argv[2])
+rows = []
+for line in tsv.read_text(encoding="utf-8").splitlines():
+    if not line.strip():
+        continue
+    tid, st, det = line.split("\t", 2)
+    rows.append({"id": tid, "status": st, "detail": det})
+
+summary = {
+    "out_dir": str(out_dir),
+    "pass": int(sys.argv[3]),
+    "fail": int(sys.argv[4]),
+    "skip": int(sys.argv[5]),
+    "overall": sys.argv[6],
+    "tests": rows,
+}
+(out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+lines = [
+    "RZCAM SELFTEST SUMMARY (%s)" % summary["overall"],
+    "=" * 78,
+    "%-24s %-6s %s" % ("TEST_ID", "STATUS", "DETAIL"),
+    "-" * 78,
+]
+for r in rows:
+    lines.append("%-24s %-6s %s" % (r["id"], r["status"], r["detail"]))
+lines.append("-" * 78)
+lines.append("PASS=%d  FAIL=%d  SKIP=%d" % (summary["pass"], summary["fail"], summary["skip"]))
+(out_dir / "summary.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+sha_lines = []
+for p in sorted(out_dir.rglob("*")):
+    if not p.is_file() or p.is_symlink():
+        continue
+    rel = p.relative_to(out_dir).as_posix()
+    if rel == "SHA256SUMS":
+        continue
+    h = hashlib.sha256(p.read_bytes()).hexdigest()
+    sha_lines.append("%s  ./%s" % (h, rel))
+(out_dir / "SHA256SUMS").write_text("\n".join(sha_lines) + "\n", encoding="utf-8")
+PY
+
+echo ""
+cat "$OUT_DIR/summary.txt"
+echo "RZCAM_SELFTEST_SUMMARY=$OUT_DIR/summary.txt"
+echo "RZCAM_SELFTEST_RESULT=$OVERALL"
+[ "$FAIL_CNT" -eq 0 ]

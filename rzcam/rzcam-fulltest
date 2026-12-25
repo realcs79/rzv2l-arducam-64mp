@@ -1,0 +1,499 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 realcs79
+#
+# rzcam-fulltest: One-line complete board verification runner for rzcam.
+# Runs:
+#   1) rzcam-selftest (T01..T16b) — aborts follow-on destructive tests if selftest fails/crashes
+#   2) T19a (--mode 4mp --vblank 800 --skip 5 --lmx custom) + readback check
+#   3) T19b (rzcam-raw --mode hd --exposure 900 --meta custom) + independent p64 check
+#   4) T20  (concurrent execution lock /tmp/rzcam.lock deterministic test)
+#   5) T21  (SIGTERM mid-capture after media link is actually observed ENABLED -> rc=143 + link disabled)
+#   6) T18  (pre-verified stage -> uninstall preserving user photo -> guaranteed reinstall)
+#   7) T17  (--rmmod opt-in via --with-rmmod; default skipped because reboot is recommended)
+#   8) T22  (full-run dmesg kernel health check including Oops/BUG/WARNING/Call trace)
+# Produces unified summary.txt, summary.json, and SHA256SUMS in /tmp/rzcam-fulltest.XXXXXX.
+set -eu
+umask 022
+export PYTHONDONTWRITEBYTECODE=1
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+OUT_DIR=''
+STAGE_DIR=''
+WITH_RMMOD=0
+OFFLINE_CLI_ONLY=0
+SYSFS_MOD_DIR="${RZCAM_SELFTEST_SYSFS_MOD:-/sys/module/arducam_64mp}"
+INSTALL_DIR='/home/root/rzcam'
+
+usage() {
+    cat <<'EOF'
+Usage:
+  rzcam-fulltest [--stage DIR] [--out-dir DIR] [--with-rmmod] [--skip-rmmod] [--offline-cli-only] [-h|--help]
+
+Options:
+  --stage DIR         Upload stage directory for T18 reinstall (default: latest /tmp/rzcam-upload.*)
+  --out-dir DIR       Output directory (default: mktemp under /tmp/rzcam-fulltest.XXXXXX)
+  --with-rmmod        Run final T17 unbind+rmmod test (reboot required after; default is SKIP)
+  --skip-rmmod        Default behavior (accepted for compatibility)
+  --offline-cli-only  Run non-hardware CLI/error checks only (reports PASS_OFFLINE_ONLY)
+  -h, --help          Show this help
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --stage)
+            [ "$#" -ge 2 ] || { echo "rzcam-fulltest: ERROR: missing --stage" >&2; exit 2; }
+            STAGE_DIR="$2"; shift 2 ;;
+        --out-dir)
+            [ "$#" -ge 2 ] || { echo "rzcam-fulltest: ERROR: missing --out-dir" >&2; exit 2; }
+            OUT_DIR="$2"; shift 2 ;;
+        --with-rmmod)
+            WITH_RMMOD=1; shift ;;
+        --skip-rmmod)
+            WITH_RMMOD=0; shift ;;
+        --offline-cli-only)
+            OFFLINE_CLI_ONLY=1; shift ;;
+        -h|--help)
+            usage; exit 0 ;;
+        *)
+            echo "rzcam-fulltest: ERROR: unknown option: $1" >&2; exit 2 ;;
+    esac
+done
+
+[ -f "$SCRIPT_DIR/rzcam-selftest" ] || { echo "rzcam-fulltest: ERROR: missing rzcam-selftest" >&2; exit 1; }
+
+if [ -n "$OUT_DIR" ]; then
+    mkdir -p "$OUT_DIR"
+else
+    OUT_DIR=$(mktemp -d /tmp/rzcam-fulltest.XXXXXX)
+fi
+
+if python3 -c '' >/dev/null 2>&1; then
+    PY_BIN=python3
+else
+    PY_BIN=python
+fi
+
+LOG_DIR="$OUT_DIR/logs"
+mkdir -p "$LOG_DIR"
+RESULTS_TSV="$OUT_DIR/results.tsv"
+: > "$RESULTS_TSV"
+
+PASS_CNT=0
+FAIL_CNT=0
+SKIP_CNT=0
+EXPECTED_SKIP_CNT=0
+UNEXPECTED_SKIP_CNT=0
+
+sleep_short() {
+    sleep 0.1 2>/dev/null || "$PY_BIN" -c 'import time; time.sleep(0.1)'
+}
+
+# Usage: record_result ID PASS|FAIL|SKIP DETAIL [expected]
+record_result() {
+    _id="$1"
+    _status="$2"
+    _detail="$3"
+    _skip_kind="${4:-unexpected}"
+    printf '%s\t%s\t%s\n' "$_id" "$_status" "$_detail" >> "$RESULTS_TSV"
+    case "$_status" in
+        PASS) PASS_CNT=$((PASS_CNT + 1)) ;;
+        FAIL) FAIL_CNT=$((FAIL_CNT + 1)) ;;
+        SKIP)
+            SKIP_CNT=$((SKIP_CNT + 1))
+            if [ "$_skip_kind" = 'expected' ]; then
+                EXPECTED_SKIP_CNT=$((EXPECTED_SKIP_CNT + 1))
+            else
+                UNEXPECTED_SKIP_CNT=$((UNEXPECTED_SKIP_CNT + 1))
+            fi
+            ;;
+    esac
+    printf '  [%-4s] %-26s %s\n' "$_status" "$_id" "$_detail"
+}
+
+check_dmesg_delta() {
+    _before="$1"; _after="$2"; _delta="$3"
+    dmesg > "$_after" 2>&1 || return 1
+    _bl=$(wc -l < "$_before" | tr -d '[:space:]')
+    _al=$(wc -l < "$_after" | tr -d '[:space:]')
+    _blast=$(tail -n 1 "$_before" 2>/dev/null || true)
+    _alast=$(tail -n 1 "$_after" 2>/dev/null || true)
+    if [ "$_al" -gt "$_bl" ]; then
+        tail -n +"$((_bl + 1))" "$_after" > "$_delta" 2>&1 || true
+    elif [ "$_al" -eq "$_bl" ] && [ "$_blast" = "$_alast" ]; then
+        : > "$_delta"
+    else
+        echo "DMESG_ROLLOVER" > "$_delta"
+        tail -n 100 "$_after" >> "$_delta" 2>&1 || true
+        return 1
+    fi
+    if grep -Eiq 'CRU retry init|Failed to (empty FIFO|stop AXI bus|allocate scratch buffer)|Failed stop HW|no input signal|FIFO error|AXI error|DMESG_ROLLOVER|\bOops\b|\bBUG:|\bWARNING:|Call trace|Unable to handle kernel' "$_delta"; then
+        return 1
+    fi
+    return 0
+}
+
+verify_jpg_shape() {
+    _img="$1"; _ew="$2"; _eh="$3"
+    "$PY_BIN" - "$_img" "$_ew" "$_eh" <<'PY'
+import sys
+from pathlib import Path
+import cv2
+
+p = Path(sys.argv[1])
+ew, eh = int(sys.argv[2]), int(sys.argv[3])
+data = p.read_bytes()
+if not data.startswith(b"\xff\xd8"):
+    raise SystemExit("bad_jpg_magic")
+img = cv2.imread(str(p), cv2.IMREAD_COLOR)
+if img is None:
+    raise SystemExit("cv2_decode_failed")
+h, w, c = img.shape
+if (w, h, c) != (ew, eh, 3):
+    raise SystemExit("shape_mismatch:%dx%d!=%dx%d" % (w, h, ew, eh))
+if int(img.max()) == int(img.min()):
+    raise SystemExit("flat_image")
+print("bytes=%d shape=%dx%d mean=%.2f" % (len(data), w, h, float(img.mean())))
+PY
+}
+
+verify_raw_custom() {
+    _raw="$1"; _meta="$2"; _ew="$3"; _eh="$4"; _evb="$5"
+    "$PY_BIN" - "$_raw" "$_meta" "$_ew" "$_eh" "$_evb" <<'PY'
+import array, hashlib, json, sys
+from pathlib import Path
+
+rp, mp = Path(sys.argv[1]), Path(sys.argv[2])
+ew, eh, evb = int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+raw_b = rp.read_bytes()
+if len(raw_b) != ew * eh * 2:
+    raise SystemExit("raw_size_mismatch")
+npix = ew * eh
+pwords = (npix + 5) // 6
+axi_bytes = (((pwords + 1) // 2) * 2) * 8
+words = array.array("Q")
+words.frombytes(raw_b[:axi_bytes])
+if sys.byteorder != "little":
+    words.byteswap()
+if any((w >> 60) != 0 for w in words) or any(raw_b[axi_bytes:]):
+    raise SystemExit("p64_integrity_failed")
+meta = json.loads(mp.read_text(encoding="utf-8"))
+if meta.get("raw_sha256") != hashlib.sha256(raw_b).hexdigest():
+    raise SystemExit("meta_sha_mismatch")
+if meta.get("controls", {}).get("vertical_blanking") != evb:
+    raise SystemExit("meta_vblank_mismatch")
+print("bytes=%d vblank=%d mean=%.2f" % (len(raw_b), evb, float(meta.get("signal_stats", {}).get("mean", 0))))
+PY
+}
+
+echo "RZCAM_FULLTEST_DIR=$OUT_DIR"
+
+if [ "$OFFLINE_CLI_ONLY" = 0 ]; then
+    dmesg > "$LOG_DIR/fulltest_dmesg_start.txt" 2>&1 || true
+fi
+
+# Step 1: Run rzcam-selftest (T01..T16b)
+ST_DIR="$OUT_DIR/selftest"
+ST_RC=0
+if [ "$OFFLINE_CLI_ONLY" = 1 ]; then
+    sh "$SCRIPT_DIR/rzcam-selftest" --offline-cli-only --out-dir "$ST_DIR" > "$LOG_DIR/selftest.log" 2>&1 || ST_RC=$?
+else
+    sh "$SCRIPT_DIR/rzcam-selftest" --out-dir "$ST_DIR" > "$LOG_DIR/selftest.log" 2>&1 || ST_RC=$?
+fi
+
+# Import selftest results; mark T03a already-loaded SKIP as expected
+if [ -f "$ST_DIR/results.tsv" ]; then
+    while IFS='	' read -r _tid _tst _tdet; do
+        [ -n "$_tid" ] || continue
+        if [ "$_tid" = 'T17_rmmod' ] && [ "$OFFLINE_CLI_ONLY" = 0 ]; then
+            continue
+        fi
+        if [ "$_tid" = 'T03a_auto_insmod' ] && [ "$_tst" = 'SKIP' ]; then
+            record_result "$_tid" "$_tst" "$_tdet" expected
+        else
+            record_result "$_tid" "$_tst" "$_tdet" unexpected
+        fi
+    done < "$ST_DIR/results.tsv"
+fi
+
+# P4: Detect selftest crash / incomplete run even if partial results.tsv existed
+if [ "$ST_RC" -ne 0 ] && [ "$FAIL_CNT" -eq 0 ]; then
+    record_result T00_selftest_aborted FAIL "rzcam-selftest exited nonzero (rc=${ST_RC}) without FAIL row; see logs/selftest.log"
+elif [ ! -f "$ST_DIR/summary.json" ]; then
+    record_result T00_selftest_incomplete FAIL "rzcam-selftest did not produce summary.json (rc=${ST_RC}); see logs/selftest.log"
+fi
+
+if [ "$OFFLINE_CLI_ONLY" = 0 ]; then
+    if [ "$FAIL_CNT" -gt 0 ]; then
+        # P4: Skip follow-on & destructive tests (T18 uninstall, T17 rmmod) when selftest failed
+        for _sk in T19a_lmx_vb_skip T19b_hd_custom_meta T20_concurrent_lock T21_signal_link_cleanup T18_uninstall_reinstall T17_rmmod; do
+            record_result "$_sk" SKIP "skipped_due_to_selftest_failure" unexpected
+        done
+    else
+        # Step 2: T19a (--mode 4mp --vblank 800 --skip 5 --lmx custom)
+        dmesg > "$LOG_DIR/T19a_dmesg_pre.txt" 2>&1 || true
+        if sh "$SCRIPT_DIR/rzcam-still" -o "$OUT_DIR/12_lmx_vb_skip.jpg" \
+               --mode 4mp --vblank 800 --skip 5 --lmx -16,-16,-16,2106,1093,2289 > "$LOG_DIR/T19a.log" 2>&1 &&
+           grep -q '^RZCAM_OK=1 ' "$LOG_DIR/T19a.log" &&
+           grep -Fq 'vblank=800' "$LOG_DIR/T19a.log" &&
+           _info=$(verify_jpg_shape "$OUT_DIR/12_lmx_vb_skip.jpg" 2312 1736 2>&1) &&
+           _sens=$(media-ctl -d /dev/media0 -e "arducam_64mp 0-001a" 2>/dev/null || true) &&
+           _vid=$(media-ctl -d /dev/media0 -e "CRU output" 2>/dev/null || true) &&
+           [ -n "$_sens" ] && [ -n "$_vid" ] &&
+           v4l2-ctl -d "$_sens" --get-ctrl=vertical_blanking | grep -Fxq 'vertical_blanking: 800' &&
+           v4l2-ctl -d "$_vid" --get-ctrl=linear_matrix_rr_coefficient,linear_matrix_bb_coefficient > "$LOG_DIR/T19a_lmx.log" 2>&1 &&
+           grep -Fxq 'linear_matrix_rr_coefficient: 2106' "$LOG_DIR/T19a_lmx.log" &&
+           grep -Fxq 'linear_matrix_bb_coefficient: 2289' "$LOG_DIR/T19a_lmx.log" &&
+           check_dmesg_delta "$LOG_DIR/T19a_dmesg_pre.txt" "$LOG_DIR/T19a_dmesg_post.txt" "$LOG_DIR/T19a_dmesg_delta.txt"; then
+            record_result T19a_lmx_vb_skip PASS "$_info"
+        else
+            record_result T19a_lmx_vb_skip FAIL "see logs/T19a*.log"
+        fi
+
+        # Step 3: T19b (rzcam-raw --mode hd --exposure 900 --meta custom)
+        dmesg > "$LOG_DIR/T19b_dmesg_pre.txt" 2>&1 || true
+        if sh "$SCRIPT_DIR/rzcam-raw" -o "$OUT_DIR/13_hd_meta.raw" \
+               --mode hd --exposure 900 --meta "$OUT_DIR/13_custom_meta.json" > "$LOG_DIR/T19b.log" 2>&1 &&
+           _info=$(verify_raw_custom "$OUT_DIR/13_hd_meta.raw" "$OUT_DIR/13_custom_meta.json" 1280 720 264 2>&1) &&
+           check_dmesg_delta "$LOG_DIR/T19b_dmesg_pre.txt" "$LOG_DIR/T19b_dmesg_post.txt" "$LOG_DIR/T19b_dmesg_delta.txt"; then
+            record_result T19b_hd_custom_meta PASS "$_info"
+        else
+            record_result T19b_hd_custom_meta FAIL "see logs/T19b*.log"
+        fi
+
+        # Step 4: T20 (concurrent execution lock /tmp/rzcam.lock; --skip 25 gives generous ~0.85s window)
+        sh "$SCRIPT_DIR/rzcam-still" -o "$OUT_DIR/14_lock_first.jpg" --skip 25 > "$LOG_DIR/T20_first.log" 2>&1 &
+        _p1=$!
+        _lock_seen=0
+        _i=0
+        while [ "$_i" -lt 80 ]; do
+            if [ -f /tmp/rzcam.lock/pid ]; then
+                _lock_seen=1
+                break
+            fi
+            if ! kill -0 "$_p1" 2>/dev/null; then
+                break
+            fi
+            sleep_short
+            _i=$((_i + 1))
+        done
+        _rc2=0
+        if [ "$_lock_seen" = 1 ]; then
+            sh "$SCRIPT_DIR/rzcam-still" -o "$OUT_DIR/14_lock_second.jpg" > "$LOG_DIR/T20_second.log" 2>&1 || _rc2=$?
+        fi
+        _rc1=0
+        wait "$_p1" || _rc1=$?
+        if [ "$_lock_seen" = 1 ] && [ "$_rc1" -eq 0 ] && [ "$_rc2" -ne 0 ] &&
+           grep -q 'another_rzcam_process_is_running' "$LOG_DIR/T20_second.log" &&
+           [ ! -e "$OUT_DIR/14_lock_second.jpg" ] &&
+           _info=$(verify_jpg_shape "$OUT_DIR/14_lock_first.jpg" 2312 1736 2>&1); then
+            record_result T20_concurrent_lock PASS "lock_blocked_2nd(rc=${_rc2}) 1st_ok ${_info}"
+        else
+            record_result T20_concurrent_lock FAIL "lock_seen=${_lock_seen} rc1=${_rc1} rc2=${_rc2}; see logs/T20_*.log"
+        fi
+
+        # Step 5: T21 (P1 fixed: send SIGTERM, NOT SIGINT, because POSIX non-interactive '&' ignores SIGINT!)
+        sh "$SCRIPT_DIR/rzcam-still" -o "$OUT_DIR/15_sigterm.jpg" --skip 25 > "$LOG_DIR/T21_sigterm.log" 2>&1 &
+        _p1=$!
+        _saw_enabled=0
+        _i=0
+        while [ "$_i" -lt 120 ]; do
+            if media-ctl -d /dev/media0 -p 2>/dev/null | grep -q -- '-> "CRU output":0 \[ENABLED\]'; then
+                _saw_enabled=1
+                break
+            fi
+            if ! kill -0 "$_p1" 2>/dev/null; then
+                break
+            fi
+            sleep_short
+            _i=$((_i + 1))
+        done
+        _sig_rc=0
+        if [ "$_saw_enabled" = 1 ]; then
+            kill -TERM "$_p1" 2>/dev/null || true
+        fi
+        wait "$_p1" || _sig_rc=$?
+        _m_rc=0
+        media-ctl -d /dev/media0 -p > "$LOG_DIR/T21_media_after.log" 2>&1 || _m_rc=$?
+        if [ "$_saw_enabled" = 1 ] && [ "$_sig_rc" -eq 143 ] && [ "$_m_rc" -eq 0 ] &&
+           ! grep -q -- '-> "CRU output":0 \[ENABLED\]' "$LOG_DIR/T21_media_after.log" &&
+           [ ! -d /tmp/rzcam.lock ]; then
+            record_result T21_signal_link_cleanup PASS "observed ENABLED -> SIGTERM(rc=143) -> link disabled & lock released"
+        else
+            record_result T21_signal_link_cleanup FAIL "saw_enabled=${_saw_enabled} sig_rc=${_sig_rc} media_rc=${_m_rc}; see logs/T21_*.log"
+        fi
+
+        # Step 6: T18 (P5 fixed: pre-validate stage & manifest match BEFORE uninstall; ignore rmdir if extra user files; ALWAYS reinstall)
+        _stage_pkg=''
+        if [ -n "$STAGE_DIR" ]; then
+            if [ -f "$STAGE_DIR/rzcam/install.sh" ]; then
+                _stage_pkg="$STAGE_DIR/rzcam"
+            elif [ -f "$STAGE_DIR/install.sh" ]; then
+                _stage_pkg="$STAGE_DIR"
+            fi
+        else
+            _latest=$(ls -dt /tmp/rzcam-upload.* 2>/dev/null | head -n 1 || true)
+            if [ -n "$_latest" ]; then
+                if [ -f "$_latest/rzcam/install.sh" ]; then
+                    _stage_pkg="$_latest/rzcam"
+                elif [ -f "$_latest/install.sh" ]; then
+                    _stage_pkg="$_latest"
+                fi
+            fi
+        fi
+
+        if [ -z "$_stage_pkg" ]; then
+            record_result T18_uninstall_reinstall SKIP "no upload stage found under /tmp/rzcam-upload.* (pass --stage DIR)" unexpected
+        elif [ ! -d "$INSTALL_DIR" ] || [ ! -f "$INSTALL_DIR/SHA256SUMS" ]; then
+            record_result T18_uninstall_reinstall SKIP "$INSTALL_DIR not installed" unexpected
+        else
+            : > "$LOG_DIR/T18.log"
+            if ! sh "$_stage_pkg/install.sh" --dry-run >> "$LOG_DIR/T18.log" 2>&1; then
+                record_result T18_uninstall_reinstall FAIL "pre-check install.sh --dry-run failed; uninstall aborted safely (see logs/T18.log)"
+            elif ! cmp -s "$_stage_pkg/SHA256SUMS" "$INSTALL_DIR/SHA256SUMS"; then
+                record_result T18_uninstall_reinstall FAIL "stage SHA256SUMS differs from installed $INSTALL_DIR; pass --stage DIR (uninstall aborted safely)"
+            else
+                _t18_ok=1
+                _src_photo="$ST_DIR/01_2312x1736_default.jpg"
+                [ -f "$_src_photo" ] || _src_photo="$OUT_DIR/12_lmx_vb_skip.jpg"
+                cp "$_src_photo" "$INSTALL_DIR/user_keep_photo.jpg" >> "$LOG_DIR/T18.log" 2>&1 || _t18_ok=0
+                if [ "$_t18_ok" = 1 ]; then
+                    sh "$_stage_pkg/uninstall.sh" >> "$LOG_DIR/T18.log" 2>&1 || _t18_ok=0
+                fi
+                if [ "$_t18_ok" = 1 ]; then
+                    if [ -e "$INSTALL_DIR/rzcam-still" ] || [ ! -f "$INSTALL_DIR/user_keep_photo.jpg" ]; then
+                        echo "T18_UNINSTALL_CHECK_FAILED" >> "$LOG_DIR/T18.log"
+                        _t18_ok=0
+                    fi
+                fi
+                rm -f "$INSTALL_DIR/user_keep_photo.jpg" 2>/dev/null || true
+                # Ignore rmdir failure in case user already had personal files in /home/root/rzcam
+                rmdir "$INSTALL_DIR" >> "$LOG_DIR/T18.log" 2>&1 || true
+
+                # Always reinstall after uninstall so /home/root/rzcam is never left empty
+                if ! sh "$_stage_pkg/install.sh" >> "$LOG_DIR/T18.log" 2>&1; then
+                    echo "RECOVERY: sh $_stage_pkg/install.sh" >> "$LOG_DIR/T18.log"
+                    _t18_ok=0
+                elif ! (cd "$INSTALL_DIR" && sha256sum -c SHA256SUMS) >> "$LOG_DIR/T18.log" 2>&1 ||
+                     ! "$INSTALL_DIR/rzcam-list" >> "$LOG_DIR/T18.log" 2>&1; then
+                    _t18_ok=0
+                fi
+
+                if [ "$_t18_ok" = 1 ]; then
+                    record_result T18_uninstall_reinstall PASS "pre-verified stage; user photo preserved on uninstall; clean reinstall & SHA256SUMS OK"
+                else
+                    record_result T18_uninstall_reinstall FAIL "see logs/T18.log (recovery: sh $_stage_pkg/install.sh)"
+                fi
+            fi
+        fi
+
+        # Step 7: T17 (P2 fixed: opt-in --with-rmmod only; default is safe SKIP recommending reboot)
+        if [ "$WITH_RMMOD" = 0 ]; then
+            record_result T17_rmmod SKIP "reboot recommended after testing (pass --with-rmmod to test unbind+rmmod)" expected
+        else
+            _run_still="$INSTALL_DIR/rzcam-still"
+            [ -f "$_run_still" ] || _run_still="$SCRIPT_DIR/rzcam-still"
+            if sh "$_run_still" -o "$OUT_DIR/16_rmmod.jpg" --mode fhd --rmmod > "$LOG_DIR/T17_rmmod.log" 2>&1 &&
+               _info=$(verify_jpg_shape "$OUT_DIR/16_rmmod.jpg" 1920 1080 2>&1) &&
+               [ ! -d "$SYSFS_MOD_DIR" ]; then
+                record_result T17_rmmod PASS "unbound+unloaded (reboot before next capture); ${_info}"
+            else
+                record_result T17_rmmod FAIL "rmmod failed (run reboot to unload cleanly); see logs/T17_rmmod.log"
+            fi
+        fi
+    fi
+
+    # Step 8: T22 (P7: full-run dmesg health check covering T01..T21/T17 including Oops/BUG/WARNING)
+    if check_dmesg_delta "$LOG_DIR/fulltest_dmesg_start.txt" "$LOG_DIR/fulltest_dmesg_end.txt" "$LOG_DIR/fulltest_dmesg_delta.txt"; then
+        record_result T22_fulltest_dmesg_clean PASS "zero CRU/Oops/BUG/WARNING errors across full run"
+    else
+        record_result T22_fulltest_dmesg_clean FAIL "kernel errors detected; see logs/fulltest_dmesg_delta.txt"
+    fi
+fi
+
+# P6: Separate PASS vs PASS_WITH_SKIP (unexpected SKIP prevents bare PASS)
+if [ "$FAIL_CNT" -gt 0 ]; then
+    OVERALL='FAIL'
+elif [ "$OFFLINE_CLI_ONLY" = 1 ]; then
+    OVERALL='PASS_OFFLINE_ONLY'
+elif [ "$UNEXPECTED_SKIP_CNT" -gt 0 ]; then
+    OVERALL='PASS_WITH_SKIP'
+else
+    OVERALL='PASS'
+fi
+
+# P7: Surface loaded-module identity warning in summary if it occurred in any log
+ID_WARN_NOTE=''
+if grep -rq 'loaded module identity (srcversion/build-id) unavailable' "$OUT_DIR" 2>/dev/null; then
+    ID_WARN_NOTE='NOTE: kernel did not expose srcversion/notes build-id for already-loaded module check.'
+fi
+
+# Unified summary.txt, summary.json, and SHA256SUMS covering ALL files under OUT_DIR
+"$PY_BIN" - "$OUT_DIR" "$RESULTS_TSV" "$PASS_CNT" "$FAIL_CNT" "$SKIP_CNT" "$EXPECTED_SKIP_CNT" "$UNEXPECTED_SKIP_CNT" "$OVERALL" "$ID_WARN_NOTE" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+out_dir = Path(sys.argv[1])
+tsv = Path(sys.argv[2])
+rows = []
+skipped_ids = []
+for line in tsv.read_text(encoding="utf-8").splitlines():
+    if not line.strip():
+        continue
+    tid, st, det = line.split("\t", 2)
+    rows.append({"id": tid, "status": st, "detail": det})
+    if st == "SKIP":
+        skipped_ids.append(tid)
+
+summary = {
+    "out_dir": str(out_dir),
+    "pass": int(sys.argv[3]),
+    "fail": int(sys.argv[4]),
+    "skip": int(sys.argv[5]),
+    "expected_skip": int(sys.argv[6]),
+    "unexpected_skip": int(sys.argv[7]),
+    "skipped_ids": skipped_ids,
+    "overall": sys.argv[8],
+    "note": sys.argv[9],
+    "tests": rows,
+}
+(out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+lines = [
+    "RZCAM FULLTEST SUMMARY (%s)" % summary["overall"],
+    "=" * 88,
+    "%-26s %-6s %s" % ("TEST_ID", "STATUS", "DETAIL"),
+    "-" * 88,
+]
+for r in rows:
+    lines.append("%-26s %-6s %s" % (r["id"], r["status"], r["detail"]))
+lines.append("-" * 88)
+lines.append(
+    "PASS=%d  FAIL=%d  SKIP=%d (expected=%d, unexpected=%d)"
+    % (summary["pass"], summary["fail"], summary["skip"], summary["expected_skip"], summary["unexpected_skip"])
+)
+if skipped_ids:
+    lines.append("SKIPPED_TESTS=%s" % ",".join(skipped_ids))
+if summary["note"]:
+    lines.append(summary["note"])
+(out_dir / "summary.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+sha_lines = []
+for p in sorted(out_dir.rglob("*")):
+    if not p.is_file() or p.is_symlink():
+        continue
+    rel = p.relative_to(out_dir).as_posix()
+    if rel == "SHA256SUMS":
+        continue
+    h = hashlib.sha256(p.read_bytes()).hexdigest()
+    sha_lines.append("%s  ./%s" % (h, rel))
+(out_dir / "SHA256SUMS").write_text("\n".join(sha_lines) + "\n", encoding="utf-8")
+PY
+
+echo ""
+cat "$OUT_DIR/summary.txt"
+echo "RZCAM_FULLTEST_DIR=$OUT_DIR"
+echo "RZCAM_FULLTEST_SUMMARY=$OUT_DIR/summary.txt"
+echo "RZCAM_FULLTEST_RESULT=$OVERALL"
+[ "$FAIL_CNT" -eq 0 ] && [ "$UNEXPECTED_SKIP_CNT" -eq 0 ]

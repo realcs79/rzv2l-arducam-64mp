@@ -1,0 +1,496 @@
+--- a/drivers/media/i2c/arducam_64mp.c
++++ b/drivers/media/i2c/arducam_64mp.c
+@@ -15,6 +15,15 @@
+ #include <linux/of_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
++/*
++ * Review-only Linux 5.10 API draft. Not validated for any attached module.
++ * Base: raspberrypi/linux 14b35093ca68bf2c81bbc90aace5007142b40b40
++ * Target API: Avnet/renesas-linux-cip
++ * c197622df526c82ae9e3674e06b4092dac33eafa
++ * Hardware identity, supplies, reset, PIXEL_RATE/DPHY and AF remain blockers.
++ */
++#include <media/v4l2-async.h>
++#include <media/v4l2-subdev.h>
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-event.h>
+@@ -40,6 +49,21 @@
+ 
+ /* Pixel rate is fixed at 900MHz for all the modes */
+ #define ARDUCAM_64MP_PIXEL_RATE		900000000
++
++/*
++ * RZ/G2L port: the c197622 rzg2l-csi2 receiver derives the D-PHY lane rate
++ * from V4L2_CID_PIXEL_RATE as pixel_rate * bpp / lanes. The 900MHz value
++ * above is the sensor's internal timing clock (frame length / HBLANK math)
++ * and stays in use internally. Report instead the CSI-2 bus pixel rate that
++ * follows from this driver's own constants: DDR link frequency, the 2 data
++ * lanes enforced in arducam_64mp_check_hwcfg() and the RAW10 bus codes.
++ * Derived only from existing constants; the real PLL/link rate is unverified.
++ */
++#define ARDUCAM_64MP_CSI2_DATA_LANES	2
++#define ARDUCAM_64MP_CSI2_BPP		10
++#define ARDUCAM_64MP_CSI2_PIXEL_RATE	\
++	(ARDUCAM_64MP_DEFAULT_LINK_FREQ * 2ULL * ARDUCAM_64MP_CSI2_DATA_LANES / \
++	 ARDUCAM_64MP_CSI2_BPP)
+ 
+ /* V_TIMING internal */
+ #define ARDUCAM_64MP_REG_FRAME_LENGTH	0x0340
+@@ -98,9 +122,19 @@
+ #define ARDUCAM_64MP_EMBEDDED_LINE_WIDTH 16384
+ #define ARDUCAM_64MP_NUM_EMBEDDED_LINES 1
+ 
++/*
++ * The Raspberry Pi base exposes an embedded-data source pad that uses the
++ * downstream Raspberry Pi media bus code MEDIA_BUS_FMT_SENSOR_DATA. The
++ * Avnet c197622 UAPI header does not define that code and its RZ/G2L
++ * CSI-2/CRU path has no separate embedded-data capture sink. Build the
++ * metadata pad only when the kernel headers define the code; never invent a
++ * value for it. Without the code the sensor exposes IMAGE_PAD only.
++ */
+ enum pad_types {
+ 	IMAGE_PAD,
++#ifdef MEDIA_BUS_FMT_SENSOR_DATA
+ 	METADATA_PAD,
++#endif
+ 	NUM_PADS
+ };
+ 
+@@ -1114,6 +1148,14 @@
+ 	{0x99c4, 0x16},
+ };
+ 
++/*
++ * Initial mode policy for the RZ/G2L CRU draft: use existing 1280x720.
++ * c197622 rzg2l-core.c limits capture to 2800x4096. This is not a claim
++ * that the mode, its timing, or the attached module has been validated.
++ * Keep the full mode table for review; explicit negotiation is unrestricted.
++ */
++#define ARDUCAM_64MP_DEFAULT_MODE_INDEX 5
++
+ /* Mode configs */
+ static const struct arducam_64mp_mode supported_modes[] = {
+ 	{
+@@ -1281,6 +1323,13 @@
+ #define ARDUCAM_64MP_XCLR_MIN_DELAY_US		8000
+ #define ARDUCAM_64MP_XCLR_DELAY_RANGE_US	1000
+ 
++/*
++ * Bounded wait after software standby (0x0100=0x00) so an active frame
++ * completes and MIPI lanes settle to LP-11 before rzg2l_csi2_stop().
++ */
++#define ARDUCAM_64MP_STANDBY_MIN_MS		10U
++#define ARDUCAM_64MP_STANDBY_MAX_MS		100U
++
+ struct arducam_64mp {
+ 	struct v4l2_subdev sd;
+ 	struct media_pad pad[NUM_PADS];
+@@ -1316,6 +1365,9 @@
+ 	/* Rewrite common registers on stream on? */
+ 	bool common_regs_written;
+ 
++	/* True if DT provides reset GPIO or explicit regulator supply */
++	bool has_hw_power_ctrl;
++
+ 	/* Current long exposure factor in use. Set through V4L2_CID_VBLANK */
+ 	unsigned int long_exp_shift;
+ };
+@@ -1416,31 +1468,32 @@
+ {
+ 	struct arducam_64mp *arducam_64mp = to_arducam_64mp(sd);
+ 	struct v4l2_mbus_framefmt *try_fmt_img =
+-		v4l2_subdev_get_try_format(sd, fh->state, IMAGE_PAD);
++		v4l2_subdev_get_try_format(sd, fh->pad, IMAGE_PAD);
++#ifdef MEDIA_BUS_FMT_SENSOR_DATA
+ 	struct v4l2_mbus_framefmt *try_fmt_meta =
+-		v4l2_subdev_get_try_format(sd, fh->state, METADATA_PAD);
++		v4l2_subdev_get_try_format(sd, fh->pad, METADATA_PAD);
++#endif
+ 	struct v4l2_rect *try_crop;
+ 
+ 	mutex_lock(&arducam_64mp->mutex);
+ 
+ 	/* Initialize try_fmt for the image pad */
+-	try_fmt_img->width = supported_modes[0].width;
+-	try_fmt_img->height = supported_modes[0].height;
++	try_fmt_img->width = supported_modes[ARDUCAM_64MP_DEFAULT_MODE_INDEX].width;
++	try_fmt_img->height = supported_modes[ARDUCAM_64MP_DEFAULT_MODE_INDEX].height;
+ 	try_fmt_img->code = arducam_64mp_get_format_code(arducam_64mp);
+ 	try_fmt_img->field = V4L2_FIELD_NONE;
+ 
++#ifdef MEDIA_BUS_FMT_SENSOR_DATA
+ 	/* Initialize try_fmt for the embedded metadata pad */
+ 	try_fmt_meta->width = ARDUCAM_64MP_EMBEDDED_LINE_WIDTH;
+ 	try_fmt_meta->height = ARDUCAM_64MP_NUM_EMBEDDED_LINES;
+ 	try_fmt_meta->code = MEDIA_BUS_FMT_SENSOR_DATA;
+ 	try_fmt_meta->field = V4L2_FIELD_NONE;
++#endif
+ 
+ 	/* Initialize try_crop */
+-	try_crop = v4l2_subdev_get_try_crop(sd, fh->state, IMAGE_PAD);
+-	try_crop->left = ARDUCAM_64MP_PIXEL_ARRAY_LEFT;
+-	try_crop->top = ARDUCAM_64MP_PIXEL_ARRAY_TOP;
+-	try_crop->width = ARDUCAM_64MP_PIXEL_ARRAY_WIDTH;
+-	try_crop->height = ARDUCAM_64MP_PIXEL_ARRAY_HEIGHT;
++	try_crop = v4l2_subdev_get_try_crop(sd, fh->pad, IMAGE_PAD);
++	*try_crop = supported_modes[ARDUCAM_64MP_DEFAULT_MODE_INDEX].crop;
+ 
+ 	mutex_unlock(&arducam_64mp->mutex);
+ 
+@@ -1587,7 +1640,7 @@
+ };
+ 
+ static int arducam_64mp_enum_mbus_code(struct v4l2_subdev *sd,
+-				       struct v4l2_subdev_state *sd_state,
++				       struct v4l2_subdev_pad_config *sd_state,
+ 				       struct v4l2_subdev_mbus_code_enum *code)
+ {
+ 	struct arducam_64mp *arducam_64mp = to_arducam_64mp(sd);
+@@ -1600,18 +1653,20 @@
+ 			return -EINVAL;
+ 
+ 		code->code = arducam_64mp_get_format_code(arducam_64mp);
++#ifdef MEDIA_BUS_FMT_SENSOR_DATA
+ 	} else {
+ 		if (code->index > 0)
+ 			return -EINVAL;
+ 
+ 		code->code = MEDIA_BUS_FMT_SENSOR_DATA;
++#endif
+ 	}
+ 
+ 	return 0;
+ }
+ 
+ static int arducam_64mp_enum_frame_size(struct v4l2_subdev *sd,
+-					struct v4l2_subdev_state *sd_state,
++					struct v4l2_subdev_pad_config *sd_state,
+ 					struct v4l2_subdev_frame_size_enum *fse)
+ {
+ 	struct arducam_64mp *arducam_64mp = to_arducam_64mp(sd);
+@@ -1630,6 +1685,7 @@
+ 		fse->max_width = fse->min_width;
+ 		fse->min_height = supported_modes[fse->index].height;
+ 		fse->max_height = fse->min_height;
++#ifdef MEDIA_BUS_FMT_SENSOR_DATA
+ 	} else {
+ 		if (fse->code != MEDIA_BUS_FMT_SENSOR_DATA || fse->index > 0)
+ 			return -EINVAL;
+@@ -1638,6 +1694,7 @@
+ 		fse->max_width = fse->min_width;
+ 		fse->min_height = ARDUCAM_64MP_NUM_EMBEDDED_LINES;
+ 		fse->max_height = fse->min_height;
++#endif
+ 	}
+ 
+ 	return 0;
+@@ -1664,6 +1721,7 @@
+ 	arducam_64mp_reset_colorspace(&fmt->format);
+ }
+ 
++#ifdef MEDIA_BUS_FMT_SENSOR_DATA
+ static void
+ arducam_64mp_update_metadata_pad_format(struct v4l2_subdev_format *fmt)
+ {
+@@ -1672,9 +1730,10 @@
+ 	fmt->format.code = MEDIA_BUS_FMT_SENSOR_DATA;
+ 	fmt->format.field = V4L2_FIELD_NONE;
+ }
++#endif
+ 
+ static int arducam_64mp_get_pad_format(struct v4l2_subdev *sd,
+-				       struct v4l2_subdev_state *sd_state,
++				       struct v4l2_subdev_pad_config *sd_state,
+ 				       struct v4l2_subdev_format *fmt)
+ {
+ 	struct arducam_64mp *arducam_64mp = to_arducam_64mp(sd);
+@@ -1689,9 +1748,13 @@
+ 			v4l2_subdev_get_try_format(&arducam_64mp->sd, sd_state,
+ 						   fmt->pad);
+ 		/* update the code which could change due to vflip or hflip: */
++#ifdef MEDIA_BUS_FMT_SENSOR_DATA
+ 		try_fmt->code = fmt->pad == IMAGE_PAD ?
+ 				arducam_64mp_get_format_code(arducam_64mp) :
+ 				MEDIA_BUS_FMT_SENSOR_DATA;
++#else
++		try_fmt->code = arducam_64mp_get_format_code(arducam_64mp);
++#endif
+ 		fmt->format = *try_fmt;
+ 	} else {
+ 		if (fmt->pad == IMAGE_PAD) {
+@@ -1700,8 +1763,10 @@
+ 							     fmt);
+ 			fmt->format.code =
+ 			       arducam_64mp_get_format_code(arducam_64mp);
++#ifdef MEDIA_BUS_FMT_SENSOR_DATA
+ 		} else {
+ 			arducam_64mp_update_metadata_pad_format(fmt);
++#endif
+ 		}
+ 	}
+ 
+@@ -1763,7 +1828,7 @@
+ }
+ 
+ static int arducam_64mp_set_pad_format(struct v4l2_subdev *sd,
+-				       struct v4l2_subdev_state *sd_state,
++				       struct v4l2_subdev_pad_config *sd_state,
+ 				       struct v4l2_subdev_format *fmt)
+ {
+ 	struct v4l2_mbus_framefmt *framefmt;
+@@ -1794,6 +1859,7 @@
+ 			arducam_64mp->fmt_code = fmt->format.code;
+ 			arducam_64mp_set_framing_limits(arducam_64mp);
+ 		}
++#ifdef MEDIA_BUS_FMT_SENSOR_DATA
+ 	} else {
+ 		if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
+ 			framefmt = v4l2_subdev_get_try_format(sd, sd_state,
+@@ -1803,6 +1869,7 @@
+ 			/* Only one embedded data mode is supported */
+ 			arducam_64mp_update_metadata_pad_format(fmt);
+ 		}
++#endif
+ 	}
+ 
+ 	mutex_unlock(&arducam_64mp->mutex);
+@@ -1812,7 +1879,7 @@
+ 
+ static const struct v4l2_rect *
+ __arducam_64mp_get_pad_crop(struct arducam_64mp *arducam_64mp,
+-			    struct v4l2_subdev_state *sd_state,
++			    struct v4l2_subdev_pad_config *sd_state,
+ 			    unsigned int pad,
+ 			    enum v4l2_subdev_format_whence which)
+ {
+@@ -1828,7 +1895,7 @@
+ }
+ 
+ static int arducam_64mp_get_selection(struct v4l2_subdev *sd,
+-				      struct v4l2_subdev_state *sd_state,
++				      struct v4l2_subdev_pad_config *sd_state,
+ 				      struct v4l2_subdev_selection *sel)
+ {
+ 	switch (sel->target) {
+@@ -1904,6 +1971,26 @@
+ 				      ARDUCAM_64MP_MODE_STREAMING);
+ }
+ 
++static unsigned int
++arducam_64mp_standby_delay_ms(struct arducam_64mp *arducam_64mp)
++{
++	u64 frame_lines, frame_us;
++	unsigned int delay_ms;
++
++	if (!arducam_64mp->mode || !arducam_64mp->vblank)
++		return ARDUCAM_64MP_STANDBY_MIN_MS;
++
++	frame_lines = (u64)arducam_64mp->mode->height +
++		      (u64)max_t(s32, arducam_64mp->vblank->val, 0);
++	frame_us = frame_lines * arducam_64mp->mode->line_length_pix;
++	do_div(frame_us, ARDUCAM_64MP_PIXEL_RATE / 1000000);
++	do_div(frame_us, 1000);
++	delay_ms = (unsigned int)min_t(u64, frame_us + 2,
++				       ARDUCAM_64MP_STANDBY_MAX_MS);
++
++	return max_t(unsigned int, delay_ms, ARDUCAM_64MP_STANDBY_MIN_MS);
++}
++
+ /* Stop streaming */
+ static void arducam_64mp_stop_streaming(struct arducam_64mp *arducam_64mp)
+ {
+@@ -1914,8 +2001,16 @@
+ 	ret = arducam_64mp_write_reg(arducam_64mp, ARDUCAM_64MP_REG_MODE_SELECT,
+ 				     ARDUCAM_64MP_REG_VALUE_08BIT,
+ 				     ARDUCAM_64MP_MODE_STANDBY);
+-	if (ret)
++	if (ret) {
+ 		dev_err(&client->dev, "%s failed to set stream\n", __func__);
++		return;
++	}
++
++	/*
++	 * Wait for the active frame to complete and MIPI lanes to settle to
++	 * LP-11 before the CSI-2 receiver stops its D-PHY/LINK.
++	 */
++	msleep(arducam_64mp_standby_delay_ms(arducam_64mp));
+ }
+ 
+ static int arducam_64mp_set_stream(struct v4l2_subdev *sd, int enable)
+@@ -2014,8 +2109,15 @@
+ 			       arducam_64mp->supplies);
+ 	clk_disable_unprepare(arducam_64mp->xclk);
+ 
+-	/* Force reprogramming of the common registers when powered up again. */
+-	arducam_64mp->common_regs_written = false;
++	/*
++	 * Force reprogramming of the common registers only when hardware power
++	 * or reset actually power-cycles/resets the sensor. With dummy
++	 * regulators and no reset GPIO, silicon state persists across standby
++	 * and re-writing cold-boot common_regs[] on a warm sensor breaks 2nd+
++	 * STREAMON on RZ/G2L CSI-2.
++	 */
++	if (arducam_64mp->has_hw_power_ctrl)
++		arducam_64mp->common_regs_written = false;
+ 
+ 	return 0;
+ }
+@@ -2051,6 +2153,24 @@
+ 	arducam_64mp_stop_streaming(arducam_64mp);
+ 	arducam_64mp->streaming = 0;
+ 	return ret;
++}
++
++static bool arducam_64mp_has_dt_supply(struct device *dev)
++{
++	unsigned int i;
++	char prop[32];
++
++	if (!dev->of_node)
++		return false;
++
++	for (i = 0; i < ARDUCAM_64MP_NUM_SUPPLIES; i++) {
++		snprintf(prop, sizeof(prop), "%s-supply",
++			 arducam_64mp_supply_name[i]);
++		if (of_find_property(dev->of_node, prop, NULL))
++			return true;
++	}
++
++	return false;
+ }
+ 
+ static int arducam_64mp_get_regulators(struct arducam_64mp *arducam_64mp)
+@@ -2149,13 +2269,16 @@
+ 	mutex_init(&arducam_64mp->mutex);
+ 	ctrl_hdlr->lock = &arducam_64mp->mutex;
+ 
+-	/* By default, PIXEL_RATE is read only */
++	/*
++	 * By default, PIXEL_RATE is read only. Report the CSI-2 bus rate for
++	 * the RZ/G2L receiver; internal timing keeps ARDUCAM_64MP_PIXEL_RATE.
++	 */
+ 	arducam_64mp->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr,
+ 						     &arducam_64mp_ctrl_ops,
+ 						     V4L2_CID_PIXEL_RATE,
+-						     ARDUCAM_64MP_PIXEL_RATE,
+-						     ARDUCAM_64MP_PIXEL_RATE, 1,
+-						     ARDUCAM_64MP_PIXEL_RATE);
++						     ARDUCAM_64MP_CSI2_PIXEL_RATE,
++						     ARDUCAM_64MP_CSI2_PIXEL_RATE, 1,
++						     ARDUCAM_64MP_CSI2_PIXEL_RATE);
+ 
+ 	/*
+ 	 * Create the controls here, but mode specific limits are setup
+@@ -2277,13 +2400,16 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	if (v4l2_fwnode_endpoint_alloc_parse(endpoint, &ep_cfg)) {
++	ret = v4l2_fwnode_endpoint_alloc_parse(endpoint, &ep_cfg);
++	if (ret) {
+ 		dev_err(dev, "could not parse endpoint\n");
+ 		goto error_out;
+ 	}
++	ret = -EINVAL;
+ 
+ 	/* Check the number of MIPI CSI2 data lanes */
+-	if (ep_cfg.bus.mipi_csi2.num_data_lanes != 2) {
++	if (ep_cfg.bus.mipi_csi2.num_data_lanes !=
++	    ARDUCAM_64MP_CSI2_DATA_LANES) {
+ 		dev_err(dev, "only 2 data lanes are currently supported\n");
+ 		goto error_out;
+ 	}
+@@ -2336,8 +2462,9 @@
+ 		return -ENODEV;
+ 
+ 	/* Check the hardware configuration in device tree */
+-	if (arducam_64mp_check_hwcfg(dev))
+-		return -EINVAL;
++	ret = arducam_64mp_check_hwcfg(dev);
++	if (ret)
++		return ret;
+ 
+ 	/* Get system clock (xclk) */
+ 	arducam_64mp->xclk = devm_clk_get(dev, NULL);
+@@ -2362,6 +2489,14 @@
+ 	/* Request optional enable pin */
+ 	arducam_64mp->reset_gpio = devm_gpiod_get_optional(dev, "reset",
+ 							   GPIOD_OUT_HIGH);
++	if (IS_ERR(arducam_64mp->reset_gpio))
++		return PTR_ERR(arducam_64mp->reset_gpio);
++
++	arducam_64mp->has_hw_power_ctrl =
++		(arducam_64mp->reset_gpio != NULL) ||
++		arducam_64mp_has_dt_supply(dev);
++	if (!arducam_64mp->has_hw_power_ctrl)
++		dev_info(dev, "No reset GPIO or DT supplies; retaining common_regs across standby\n");
+ 
+ 	/*
+ 	 * The sensor must be powered for arducam_64mp_identify_module()
+@@ -2375,19 +2510,21 @@
+ 	if (ret)
+ 		goto error_power_off;
+ 
+-	/* Set default mode to max resolution */
+-	arducam_64mp->mode = &supported_modes[0];
++	/* Set the initial ACTIVE mode to the CRU draft default. */
++	arducam_64mp->mode = &supported_modes[ARDUCAM_64MP_DEFAULT_MODE_INDEX];
+ 	arducam_64mp->fmt_code = MEDIA_BUS_FMT_SRGGB10_1X10;
+ 
+-	/* Enable runtime PM and turn off the device */
+-	pm_runtime_set_active(dev);
++	/* Keep the original idle policy; unwind active/suspended states below. */
++	ret = pm_runtime_set_active(dev);
++	if (ret)
++		goto error_power_off;
+ 	pm_runtime_enable(dev);
+ 	pm_runtime_idle(dev);
+ 
+ 	/* This needs the pm runtime to be registered. */
+ 	ret = arducam_64mp_init_controls(arducam_64mp);
+ 	if (ret)
+-		goto error_power_off;
++		goto error_pm;
+ 
+ 	/* Initialize subdev */
+ 	arducam_64mp->sd.internal_ops = &arducam_64mp_internal_ops;
+@@ -2397,7 +2534,9 @@
+ 
+ 	/* Initialize source pads */
+ 	arducam_64mp->pad[IMAGE_PAD].flags = MEDIA_PAD_FL_SOURCE;
++#ifdef MEDIA_BUS_FMT_SENSOR_DATA
+ 	arducam_64mp->pad[METADATA_PAD].flags = MEDIA_PAD_FL_SOURCE;
++#endif
+ 
+ 	ret = media_entity_pads_init(&arducam_64mp->sd.entity, NUM_PADS,
+ 				     arducam_64mp->pad);
+@@ -2406,7 +2545,7 @@
+ 		goto error_handler_free;
+ 	}
+ 
+-	ret = v4l2_async_register_subdev_sensor(&arducam_64mp->sd);
++	ret = v4l2_async_register_subdev_sensor_common(&arducam_64mp->sd);
+ 	if (ret < 0) {
+ 		dev_err(dev, "failed to register sensor sub-device: %d\n", ret);
+ 		goto error_media_entity;
+@@ -2420,10 +2559,15 @@
+ error_handler_free:
+ 	arducam_64mp_free_controls(arducam_64mp);
+ 
++error_pm:
++	pm_runtime_disable(dev);
++	if (!pm_runtime_status_suspended(dev))
++		arducam_64mp_power_off(dev);
++	pm_runtime_set_suspended(dev);
++	return ret;
+ error_power_off:
+-	pm_runtime_disable(&client->dev);
+-	pm_runtime_set_suspended(&client->dev);
+-	arducam_64mp_power_off(&client->dev);
++	arducam_64mp_power_off(dev);
++	pm_runtime_set_suspended(dev);
+ 
+ 	return ret;
+ }

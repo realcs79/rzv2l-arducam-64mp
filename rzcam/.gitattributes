@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Enforce Unix LF line endings across all rzcam scripts, metadata, and docs
+# so Windows clones with core.autocrlf=true preserve SHA256SUMS and shebangs.
+* text=auto eol=lf
+
+rzcam-still text eol=lf
+rzcam-raw text eol=lf
+rzcam-list text eol=lf
+rzcam-selftest text eol=lf
+rzcam-fulltest text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+SHA256SUMS text eol=lf
+LICENSE text eol=lf
+.gitattributes text eol=lf
+
+*.jpg binary
+*.jpeg binary
+*.png binary
+*.raw binary
+*.yuyv binary
+*.dtbo binary
+*.ko binary

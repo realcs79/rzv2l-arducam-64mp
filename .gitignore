@@ -1,0 +1,13 @@
+# Your own builds, captures and binaries stay local.
+retrieved/
+__pycache__/
+*.ko
+*.o
+*.dtb
+*.dtbo
+*.raw
+*.yuyv
+*.img
+*.tar
+*.jpg
+*.png

@@ -1,0 +1,140 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 realcs79
+#
+# rzcam-raw: Lossless RAW10 (CRU p64_continuous) capture + metadata JSON for Arducam 64MP on RZBoard V2L.
+set -eu
+umask 022
+export PYTHONDONTWRITEBYTECODE=1
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=rzcam-common.sh
+. "$SCRIPT_DIR/rzcam-common.sh"
+
+usage() {
+    cat <<'EOF'
+Usage:
+  rzcam-raw -o <frame.raw> [options]
+
+Options:
+  -o, --output PATH      Output RAW10 file path (required; CRU p64_continuous layout)
+  --meta PATH            Output metadata JSON path (default: <output>.json)
+  --mode NAME            Resolution preset: full4x4|4mp (2312x1736, default),
+                         1080p|fhd (1920x1080), 720p|hd (1280x720), or experimental
+                         roi-l0 (2288x1736 unbinned crop; separate clean-boot L0 KO)
+  --width W --height H   Explicit resolution (2312x1736, 1920x1080, 1280x720, or 2288x1736)
+  --exposure N           Sensor exposure lines (default: 1200; <=350ms CRU retry guard)
+  --gain N               Sensor analogue_gain 0..1008 (default: 896)
+  --vblank N             Explicit vertical_blanking override (optional; <=350ms guard)
+  --skip N               Warmup frames to discard before saving 1 frame (default: 3)
+  --keep-module          Keep arducam_64mp loaded after capture (default)
+  --rmmod                Unload arducam_64mp via I2C unbind+rmmod if idle (refcnt<=1);
+                         reboot required before next capture
+  -h, --help             Show this help
+EOF
+}
+
+OUT_PATH=''
+META_PATH=''
+MODE_NAME=''
+REQ_W=''
+REQ_H=''
+EXPOSURE="$RZCAM_DEFAULT_EXPOSURE"
+GAIN="$RZCAM_DEFAULT_GAIN"
+VBLANK_IN=''
+SKIP="$RZCAM_DEFAULT_SKIP"
+DO_RMMOD=0
+
+if [ "$#" -eq 0 ]; then
+    usage >&2
+    exit 2
+fi
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o|--output)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_output
+            OUT_PATH="$2"; shift 2 ;;
+        --meta)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_meta
+            META_PATH="$2"; shift 2 ;;
+        --mode)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_mode
+            MODE_NAME="$2"; shift 2 ;;
+        --width)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_width
+            REQ_W="$2"; shift 2 ;;
+        --height)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_height
+            REQ_H="$2"; shift 2 ;;
+        --exposure)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_exposure
+            EXPOSURE="$2"; shift 2 ;;
+        --gain)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_gain
+            GAIN="$2"; shift 2 ;;
+        --vblank)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_vblank
+            VBLANK_IN="$2"; shift 2 ;;
+        --skip)
+            [ "$#" -ge 2 ] || rzcam_die missing_arg_skip
+            SKIP="$2"; shift 2 ;;
+        --keep-module)
+            DO_RMMOD=0; shift ;;
+        --rmmod)
+            DO_RMMOD=1; shift ;;
+        -h|--help)
+            usage
+            exit 0 ;;
+        *)
+            rzcam_die "unknown_option:$1" ;;
+    esac
+done
+
+[ -n "$OUT_PATH" ] || rzcam_die "output_path_required_use_-o"
+rzcam_check_output_path output "$OUT_PATH"
+
+if [ -z "$META_PATH" ]; then
+    META_PATH="${OUT_PATH}.json"
+fi
+rzcam_check_output_path meta "$META_PATH"
+
+rzcam_resolve_mode "$MODE_NAME" "$REQ_W" "$REQ_H"
+rzcam_resolve_timing "$EXPOSURE" "$GAIN" "$SKIP" "$VBLANK_IN"
+
+[ -f "$SCRIPT_DIR/rzcam_convert.py" ] || rzcam_die "missing_helper:$SCRIPT_DIR/rzcam_convert.py"
+
+rzcam_install_traps
+rzcam_ensure_ready "$DO_RMMOD" 0
+rzcam_configure_pipeline RG10 "$EXPOSURE" "$GAIN" 0
+rzcam_capture_one "$SKIP" "$RZCAM_WORK/frame.raw"
+
+# 1) Validate p64_continuous packing & build metadata in temp work dir first
+META_SUMMARY=$(python3 "$SCRIPT_DIR/rzcam_convert.py" raw-meta \
+    "$RZCAM_WORK/frame.raw" "$RZCAM_WORK/meta.json" \
+    --raw-output-path "$OUT_PATH" \
+    --width "$RZCAM_W" --height "$RZCAM_H" \
+    --mode "$RZCAM_MODE_ID" \
+    --exposure "$EXPOSURE" --gain "$GAIN" \
+    --vblank "$RZCAM_VBLANK" --hblank "$RZCAM_HBLANK" \
+    --llp "$RZCAM_LLP" --pixel-rate "$RZCAM_PIXEL_RATE_BUS" \
+    --skip "$SKIP" --hw-slots "$RZCAM_HW_SLOTS" --mmap-bufs "$RZCAM_MMAP_BUFS" --focus "$RZCAM_LENS_NOTE") ||
+    rzcam_die raw_validation_or_meta_failed
+
+# 2) Commit RAW file FIRST, then commit metadata JSON (prevents orphan JSON if RAW write fails)
+_out_tmp="${OUT_PATH}.rzcam-tmp.$$"
+cp "$RZCAM_WORK/frame.raw" "$_out_tmp" && mv -f "$_out_tmp" "$OUT_PATH" || {
+    rm -f "$_out_tmp" 2>/dev/null || true
+    rzcam_die raw_output_write_failed
+}
+
+_meta_tmp="${META_PATH}.rzcam-tmp.$$"
+cp "$RZCAM_WORK/meta.json" "$_meta_tmp" && mv -f "$_meta_tmp" "$META_PATH" || {
+    rm -f "$_meta_tmp" 2>/dev/null || true
+    rzcam_die meta_output_write_failed
+}
+
+rzcam_maybe_rmmod "$DO_RMMOD"
+
+echo "RZCAM_OK=1 tool=rzcam-raw mode=${RZCAM_MODE_ID} size=${RZCAM_W}x${RZCAM_H} fmt=RG10 layout=CRU-RAW10-P64-CONT exposure=${EXPOSURE} gain=${GAIN} vblank=${RZCAM_VBLANK} out=${OUT_PATH} meta=${META_PATH}${RZCAM_LENS_NOTE:+ focus=$RZCAM_LENS_NOTE}"
+echo "RZCAM_STATS=${META_SUMMARY}"

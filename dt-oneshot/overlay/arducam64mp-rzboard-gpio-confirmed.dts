@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: GPL-2.0
+/dts-v1/;
+/plugin/;
+
+/*
+ * G1 confirmed: J4-11 P2_0 / gpio-136 is an active-high camera power enable.
+ * Pi cam1_reg/cam_dummy_reg are fixed regulators with no microvolt properties
+ * in bcm270x.dtsi L147-162. Pi 64MP overlay comments 2.8/1.8/1.2V at L24-26,
+ * but only comments, not regulator properties. No RZBoard voltage evidence:
+ * emit no unsupported min/max voltage or startup/off-on-delay properties.
+ */
+/* Not "/ {": dtc would put these nodes outside of the fragments, and the kernel ignores them there */
+&{/} {
+	cam1_reg: arducam-vana-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "arducam_vana";
+		gpio = <&pinctrl 0x10 0>;
+		enable-active-high;
+		status = "okay";
+	};
+
+	arducam_vdig_dummy: arducam-vdig-dummy {
+		compatible = "regulator-fixed";
+		regulator-name = "arducam_vdig";
+		status = "okay";
+	};
+
+	arducam_vddl_dummy: arducam-vddl-dummy {
+		compatible = "regulator-fixed";
+		regulator-name = "arducam_vddl";
+		status = "okay";
+	};
+};
+
+&cru {
+	status = "okay";
+};
+
+&csi2 {
+	status = "okay";
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		port@0 {
+			reg = <0>;
+			csi2_in_arducam: endpoint {
+				clock-lanes = <0>;
+				data-lanes = <1 2>;
+				clock-noncontinuous;
+				link-frequencies = /bits/ 64 <456000000>;
+				remote-endpoint = <&arducam_64mp_out>;
+			};
+		};
+	};
+};
+
+&i2c0 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	arducam_64mp: arducam_64mp@1a {
+		compatible = "arducam,64mp";
+		reg = <0x1a>;
+		status = "okay";
+		clocks = <&clk_ext_camera>;
+		clock-names = "xclk";
+
+		VANA-supply = <&cam1_reg>;
+		VDIG-supply = <&arducam_vdig_dummy>;
+		VDDL-supply = <&arducam_vddl_dummy>;
+
+		port {
+			arducam_64mp_out: endpoint {
+				clock-lanes = <0>;
+				data-lanes = <1 2>;
+				clock-noncontinuous;
+				link-frequencies = /bits/ 64 <456000000>;
+				remote-endpoint = <&csi2_in_arducam>;
+			};
+		};
+	};
+};

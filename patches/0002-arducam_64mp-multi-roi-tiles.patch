@@ -1,0 +1,900 @@
+--- a/drivers/media/i2c/arducam_64mp.c
++++ b/drivers/media/i2c/arducam_64mp.c
+@@ -27,6 +27,35 @@
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-event.h>
++/*
++ * Multi-ROI digital crop tile driver for 9152x6944 sequential capture.
++ * Read-only marker prevents accidental confusion with baseline KO (b065dbb1)
++ * or fixed single-ROI trial KOs (L0/L1144).
++ */
++static unsigned int fullres_tiles_mode = 1;
++module_param(fullres_tiles_mode, uint, 0444);
++MODULE_PARM_DESC(fullres_tiles_mode,
++		 "Multi-ROI tile driver marker (read-only = 1; do not override)");
++
++/*
++ * Digital crop bounds inside official Pi 9152x6944 output window (last 96 cols
++ * of 9248 active array excluded) and RZ/V2L CRU limits (2800x4096; <=4088).
++ * 8-pixel alignment preserves RGGB 2x2 phase, CRU 2x4 alignment, 4x4 cell
++ * alignment, and supports both 4x2 (2336x3504, 2304x3504) and L0/L1144
++ * calibration tiles (2288x1736, left=1144).
++ */
++#define ARDUCAM_64MP_TILE_CANVAS_W		9152U
++#define ARDUCAM_64MP_TILE_CANVAS_H		6944U
++#define ARDUCAM_64MP_TILE_MIN_W			320U
++#define ARDUCAM_64MP_TILE_MAX_W			2800U
++#define ARDUCAM_64MP_TILE_MIN_H			240U
++#define ARDUCAM_64MP_TILE_MAX_H			4088U
++#define ARDUCAM_64MP_TILE_ALIGN			8U
++#define ARDUCAM_64MP_TILE_DEFAULT_W		2288U
++#define ARDUCAM_64MP_TILE_DEFAULT_H		1736U
++#define ARDUCAM_64MP_TILE_LINE_LENGTH		0xb6b2U
++#define ARDUCAM_64MP_TILE_FRAME_LENGTH		0x1b76U
++
+ #include <media/v4l2-fwnode.h>
+ #include <media/v4l2-mediabus.h>
+ 
+@@ -883,389 +912,36 @@
+ 	{0x020f, 0x00},
+ };
+ 
+-/* 16 mpix 10fps */
+-static const struct arducam_64mp_reg mode_4624x3472_regs[] = {
+-	{0x0342, 0x63},
+-	{0x0343, 0x97},
+-	{0x0340, 0x0d},
+-	{0x0341, 0xca},
+-	{0x0344, 0x00},
+-	{0x0345, 0x00},
+-	{0x0346, 0x00},
+-	{0x0347, 0x00},
+-	{0x0348, 0x24},
+-	{0x0349, 0x1f},
+-	{0x034a, 0x1b},
+-	{0x034b, 0x1f},
+-	{0x0900, 0x01},
+-	{0x0901, 0x22},
+-	{0x0902, 0x08},
+-	{0x30d8, 0x04},
+-	{0x3200, 0x41},
+-	{0x3201, 0x41},
+-	{0x0408, 0x00},
+-	{0x0409, 0x00},
+-	{0x040a, 0x00},
+-	{0x040b, 0x00},
+-	{0x040c, 0x12},
+-	{0x040d, 0x10},
+-	{0x040e, 0x0d},
+-	{0x040f, 0x90},
+-	{0x034c, 0x12},
+-	{0x034d, 0x10},
+-	{0x034e, 0x0d},
+-	{0x034f, 0x90},
+-	{0x30d9, 0x00},
+-	{0x32d5, 0x00},
+-	{0x32d6, 0x00},
+-	{0x401e, 0x00},
+-	{0x40b8, 0x01},
+-	{0x40b9, 0x2c},
+-	{0x40bc, 0x01},
+-	{0x40bd, 0x18},
+-	{0x40be, 0x00},
+-	{0x40bf, 0x00},
+-	{0x41a4, 0x00},
+-	{0x5a09, 0x01},
+-	{0x5a17, 0x01},
+-	{0x5a25, 0x01},
+-	{0x5a33, 0x01},
+-	{0x98d7, 0xb4},
+-	{0x98d8, 0x8c},
+-	{0x98d9, 0x0a},
+-	{0x99c4, 0x16},
+-};
+-
+-/* 4k 20fps mode */
+-static const struct arducam_64mp_reg mode_3840x2160_regs[] = {
+-	{0x0342, 0x4e},
+-	{0x0343, 0xb7},
+-	{0x0340, 0x08},
+-	{0x0341, 0xb9},
+-	{0x0344, 0x03},
+-	{0x0345, 0x10},
+-	{0x0346, 0x05},
+-	{0x0347, 0x20},
+-	{0x0348, 0x21},
+-	{0x0349, 0x0f},
+-	{0x034a, 0x15},
+-	{0x034b, 0xff},
+-	{0x0900, 0x01},
+-	{0x0901, 0x22},
+-	{0x0902, 0x08},
+-	{0x30d8, 0x04},
+-	{0x3200, 0x41},
+-	{0x3201, 0x41},
+-	{0x0408, 0x00},
+-	{0x0409, 0x00},
+-	{0x040a, 0x00},
+-	{0x040b, 0x00},
+-	{0x040c, 0x0f},
+-	{0x040d, 0x00},
+-	{0x040e, 0x08},
+-	{0x040f, 0x70},
+-	{0x034c, 0x0f},
+-	{0x034d, 0x00},
+-	{0x034e, 0x08},
+-	{0x034f, 0x70},
+-	{0x30d9, 0x00},
+-	{0x32d5, 0x00},
+-	{0x32d6, 0x00},
+-	{0x401e, 0x00},
+-	{0x40b8, 0x01},
+-	{0x40b9, 0x2c},
+-	{0x40bc, 0x01},
+-	{0x40bd, 0x18},
+-	{0x40be, 0x00},
+-	{0x40bf, 0x00},
+-	{0x41a4, 0x00},
+-	{0x5a09, 0x01},
+-	{0x5a17, 0x01},
+-	{0x5a25, 0x01},
+-	{0x5a33, 0x01},
+-	{0x98d7, 0xb4},
+-	{0x98d8, 0x8c},
+-	{0x98d9, 0x0a},
+-	{0x99c4, 0x16},
+-};
+-
+-/* 4x4 binned 30fps mode */
+-static const struct arducam_64mp_reg mode_2312x1736_regs[] = {
+-	{0x0342, 0x33},
+-	{0x0343, 0x60},
+-	{0x0340, 0x08},
+-	{0x0341, 0xe9},
+-	{0x0344, 0x00},
+-	{0x0345, 0x00},
+-	{0x0346, 0x00},
+-	{0x0347, 0x00},
+-	{0x0348, 0x24},
+-	{0x0349, 0x1f},
+-	{0x034a, 0x1b},
+-	{0x034b, 0x1f},
+-	{0x0900, 0x01},
+-	{0x0901, 0x44},
+-	{0x0902, 0x08},
+-	{0x30d8, 0x00},
+-	{0x3200, 0x43},
+-	{0x3201, 0x43},
+-	{0x0408, 0x00},
+-	{0x0409, 0x00},
+-	{0x040a, 0x00},
+-	{0x040b, 0x00},
+-	{0x040c, 0x09},
+-	{0x040d, 0x08},
+-	{0x040e, 0x06},
+-	{0x040f, 0xc8},
+-	{0x034c, 0x09},
+-	{0x034d, 0x08},
+-	{0x034e, 0x06},
+-	{0x034f, 0xc8},
+-	{0x30d9, 0x01},
+-	{0x32d5, 0x00},
+-	{0x32d6, 0x00},
+-	{0x401e, 0x00},
+-	{0x40b8, 0x01},
+-	{0x40b9, 0x2c},
+-	{0x40bc, 0x01},
+-	{0x40bd, 0x18},
+-	{0x40be, 0x00},
+-	{0x40bf, 0x00},
+-	{0x41a4, 0x00},
+-	{0x5a09, 0x01},
+-	{0x5a17, 0x01},
+-	{0x5a25, 0x01},
+-	{0x5a33, 0x01},
+-	{0x98d7, 0xb4},
+-	{0x98d8, 0x8c},
+-	{0x98d9, 0x0a},
+-	{0x99c4, 0x16},
+-};
+-
+-/* 1080p 60fps mode */
+-static const struct arducam_64mp_reg mode_1920x1080_regs[] = {
+-	{0x0342, 0x29},
+-	{0x0343, 0xe3},
+-	{0x0340, 0x05},
+-	{0x0341, 0x76},
+-	{0x0344, 0x03},
+-	{0x0345, 0x10},
+-	{0x0346, 0x05},
+-	{0x0347, 0x20},
+-	{0x0348, 0x21},
+-	{0x0349, 0x0f},
+-	{0x034a, 0x16},
+-	{0x034b, 0x0f},
+-	{0x0900, 0x01},
+-	{0x0901, 0x44},
+-	{0x0902, 0x08},
+-	{0x30d8, 0x04},
+-	{0x3200, 0x43},
+-	{0x3201, 0x43},
+-	{0x0408, 0x00},
+-	{0x0409, 0x00},
+-	{0x040a, 0x00},
+-	{0x040b, 0x00},
+-	{0x040c, 0x07},
+-	{0x040d, 0x80},
+-	{0x040e, 0x04},
+-	{0x040f, 0x38},
+-	{0x034c, 0x07},
+-	{0x034d, 0x80},
+-	{0x034e, 0x04},
+-	{0x034f, 0x38},
+-	{0x30d9, 0x00},
+-	{0x32d5, 0x00},
+-	{0x32d6, 0x00},
+-	{0x401e, 0x00},
+-	{0x40b8, 0x01},
+-	{0x40b9, 0x2c},
+-	{0x40bc, 0x01},
+-	{0x40bd, 0x18},
+-	{0x40be, 0x00},
+-	{0x40bf, 0x00},
+-	{0x41a4, 0x00},
+-	{0x5a09, 0x01},
+-	{0x5a17, 0x01},
+-	{0x5a25, 0x01},
+-	{0x5a33, 0x01},
+-	{0x98d7, 0xb4},
+-	{0x98d8, 0x8c},
+-	{0x98d9, 0x0a},
+-	{0x99c4, 0x16},
+-};
+-
+-/* 720p 120fps mode */
+-static const struct arducam_64mp_reg mode_1280x720_regs[] = {
+-	{0x0342, 0x1d},
+-	{0x0343, 0xc4},
+-	{0x0340, 0x03},
+-	{0x0341, 0xd8},
+-	{0x0344, 0x08},
+-	{0x0345, 0x10},
+-	{0x0346, 0x07},
+-	{0x0347, 0xf0},
+-	{0x0348, 0x1c},
+-	{0x0349, 0x0f},
+-	{0x034a, 0x13},
+-	{0x034b, 0x3f},
+-	{0x0900, 0x01},
+-	{0x0901, 0x44},
+-	{0x0902, 0x08},
+-	{0x30d8, 0x04},
+-	{0x3200, 0x43},
+-	{0x3201, 0x43},
+-	{0x0408, 0x00},
+-	{0x0409, 0x00},
+-	{0x040a, 0x00},
+-	{0x040b, 0x00},
+-	{0x040c, 0x05},
+-	{0x040d, 0x00},
+-	{0x040e, 0x02},
+-	{0x040f, 0xd0},
+-	{0x034c, 0x05},
+-	{0x034d, 0x00},
+-	{0x034e, 0x02},
+-	{0x034f, 0xd0},
+-	{0x30d9, 0x00},
+-	{0x32d5, 0x00},
+-	{0x32d6, 0x00},
+-	{0x401e, 0x00},
+-	{0x40b8, 0x01},
+-	{0x40b9, 0x2c},
+-	{0x40bc, 0x01},
+-	{0x40bd, 0x18},
+-	{0x40be, 0x00},
+-	{0x40bf, 0x00},
+-	{0x41a4, 0x00},
+-	{0x5a09, 0x01},
+-	{0x5a17, 0x01},
+-	{0x5a25, 0x01},
+-	{0x5a33, 0x01},
+-	{0x98d7, 0xb4},
+-	{0x98d8, 0x8c},
+-	{0x98d9, 0x0a},
+-	{0x99c4, 0x16},
+-};
+-
+ /*
+  * Initial mode policy for the RZ/G2L CRU draft: use existing 1280x720.
+  * c197622 rzg2l-core.c limits capture to 2800x4096. This is not a claim
+  * that the mode, its timing, or the attached module has been validated.
+  * Keep the full mode table for review; explicit negotiation is unrestricted.
+  */
+-#define ARDUCAM_64MP_DEFAULT_MODE_INDEX 5
++#define ARDUCAM_64MP_DEFAULT_MODE_INDEX 0
+ 
+ /* Mode configs */
+ static const struct arducam_64mp_mode supported_modes[] = {
+ 	{
+-		.width = 9152,
+-		.height = 6944,
+-		.line_length_pix = 0xb6b2,
++		/* Initial active state matches L0-verified 2288x1736 @ (0,0). */
++		.width = ARDUCAM_64MP_TILE_DEFAULT_W,
++		.height = ARDUCAM_64MP_TILE_DEFAULT_H,
++		.line_length_pix = ARDUCAM_64MP_TILE_LINE_LENGTH,
+ 		.crop = {
+-			.left = ARDUCAM_64MP_PIXEL_ARRAY_LEFT,
+-			.top = ARDUCAM_64MP_PIXEL_ARRAY_TOP,
+-			.width = 9248,
+-			.height = 6944,
++			.left = 0,
++			.top = 0,
++			.width = ARDUCAM_64MP_TILE_DEFAULT_W,
++			.height = ARDUCAM_64MP_TILE_DEFAULT_H,
+ 		},
++		/* Metadata ratio for 46770 * 7030 / 900MHz (2.7375 fps measured on L0). */
+ 		.timeperframe_default = {
+-			.numerator = 100,
+-			.denominator = 270
++			.numerator = 328793100,
++			.denominator = 900000000,
+ 		},
+ 		.reg_list = {
+ 			.num_of_regs = ARRAY_SIZE(mode_9152x6944_regs),
+ 			.regs = mode_9152x6944_regs,
+-		}
+-	}, {
+-		.width = 4624,
+-		.height = 3472,
+-		.line_length_pix = 0x6397,
+-		.crop = {
+-			.left = ARDUCAM_64MP_PIXEL_ARRAY_LEFT,
+-			.top = ARDUCAM_64MP_PIXEL_ARRAY_TOP,
+-			.width = 9248,
+-			.height = 6944,
+ 		},
+-		.timeperframe_default = {
+-			.numerator = 100,
+-			.denominator = 1000
+-		},
+-		.reg_list = {
+-			.num_of_regs = ARRAY_SIZE(mode_4624x3472_regs),
+-			.regs = mode_4624x3472_regs,
+-		}
+-	}, {
+-		.width = 3840,
+-		.height = 2160,
+-		.line_length_pix = 0x4eb7,
+-		.crop = {
+-			.left = ARDUCAM_64MP_PIXEL_ARRAY_LEFT + 784,
+-			.top = ARDUCAM_64MP_PIXEL_ARRAY_TOP + 1312,
+-			.width = 7680,
+-			.height = 4320,
+-		},
+-		.timeperframe_default = {
+-			.numerator = 100,
+-			.denominator = 2000
+-		},
+-		.reg_list = {
+-			.num_of_regs = ARRAY_SIZE(mode_3840x2160_regs),
+-			.regs = mode_3840x2160_regs,
+-		}
+-	}, {
+-		.width = 2312,
+-		.height = 1736,
+-		.line_length_pix = 0x3360,
+-		.crop = {
+-			.left = ARDUCAM_64MP_PIXEL_ARRAY_LEFT,
+-			.top = ARDUCAM_64MP_PIXEL_ARRAY_TOP,
+-			.width = 9248,
+-			.height = 6944,
+-		},
+-		.timeperframe_default = {
+-			.numerator = 100,
+-			.denominator = 3000
+-		},
+-		.reg_list = {
+-			.num_of_regs = ARRAY_SIZE(mode_2312x1736_regs),
+-			.regs = mode_2312x1736_regs,
+-		}
+-	}, {
+-		.width = 1920,
+-		.height = 1080,
+-		.line_length_pix = 0x29e3,
+-		.crop = {
+-			.left = ARDUCAM_64MP_PIXEL_ARRAY_LEFT + 784,
+-			.top = ARDUCAM_64MP_PIXEL_ARRAY_TOP + 1312,
+-			.width = 7680,
+-			.height = 4320,
+-		},
+-		.timeperframe_default = {
+-			.numerator = 100,
+-			.denominator = 6000
+-		},
+-		.reg_list = {
+-			.num_of_regs = ARRAY_SIZE(mode_1920x1080_regs),
+-			.regs = mode_1920x1080_regs,
+-		}
+-	}, {
+-		.width = 1280,
+-		.height = 720,
+-		.line_length_pix = 0x1dc4,
+-		.crop = {
+-			.left = ARDUCAM_64MP_PIXEL_ARRAY_LEFT + 2064,
+-			.top = ARDUCAM_64MP_PIXEL_ARRAY_TOP + 2032,
+-			.width = 5120,
+-			.height = 2880,
+-		},
+-		.timeperframe_default = {
+-			.numerator = 100,
+-			.denominator = 12000
+-		},
+-		.reg_list = {
+-			.num_of_regs = ARRAY_SIZE(mode_1280x720_regs),
+-			.regs = mode_1280x720_regs,
+-		}
+ 	},
+ };
+ 
+@@ -1328,7 +1004,7 @@
+  * completes and MIPI lanes settle to LP-11 before rzg2l_csi2_stop().
+  */
+ #define ARDUCAM_64MP_STANDBY_MIN_MS		10U
+-#define ARDUCAM_64MP_STANDBY_MAX_MS		100U
++#define ARDUCAM_64MP_STANDBY_MAX_MS		750U
+ 
+ struct arducam_64mp {
+ 	struct v4l2_subdev sd;
+@@ -1350,8 +1026,9 @@
+ 	struct v4l2_ctrl *vblank;
+ 	struct v4l2_ctrl *hblank;
+ 
+-	/* Current mode */
++	/* Current mode (always points to active_mode) */
+ 	const struct arducam_64mp_mode *mode;
++	struct arducam_64mp_mode active_mode;
+ 
+ 	/*
+ 	 * Mutex for serialized access:
+@@ -1462,6 +1139,26 @@
+ 	    (arducam_64mp->hflip->val ? 1 : 0);
+ 
+ 	return codes[i];
++}
++
++static bool arducam_64mp_valid_tile_rect(const struct v4l2_rect *r)
++{
++	if (r->left < 0 || r->top < 0)
++		return false;
++	if (r->width < ARDUCAM_64MP_TILE_MIN_W ||
++	    r->width > ARDUCAM_64MP_TILE_MAX_W)
++		return false;
++	if (r->height < ARDUCAM_64MP_TILE_MIN_H ||
++	    r->height > ARDUCAM_64MP_TILE_MAX_H)
++		return false;
++	if ((((u32)r->left | (u32)r->top | r->width | r->height) &
++	     (ARDUCAM_64MP_TILE_ALIGN - 1)) != 0)
++		return false;
++	if ((u64)(u32)r->left + r->width > ARDUCAM_64MP_TILE_CANVAS_W ||
++	    (u64)(u32)r->top + r->height > ARDUCAM_64MP_TILE_CANVAS_H)
++		return false;
++
++	return true;
+ }
+ 
+ static int arducam_64mp_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+@@ -1478,8 +1175,8 @@
+ 	mutex_lock(&arducam_64mp->mutex);
+ 
+ 	/* Initialize try_fmt for the image pad */
+-	try_fmt_img->width = supported_modes[ARDUCAM_64MP_DEFAULT_MODE_INDEX].width;
+-	try_fmt_img->height = supported_modes[ARDUCAM_64MP_DEFAULT_MODE_INDEX].height;
++	try_fmt_img->width = arducam_64mp->active_mode.width;
++	try_fmt_img->height = arducam_64mp->active_mode.height;
+ 	try_fmt_img->code = arducam_64mp_get_format_code(arducam_64mp);
+ 	try_fmt_img->field = V4L2_FIELD_NONE;
+ 
+@@ -1493,7 +1190,7 @@
+ 
+ 	/* Initialize try_crop */
+ 	try_crop = v4l2_subdev_get_try_crop(sd, fh->pad, IMAGE_PAD);
+-	*try_crop = supported_modes[ARDUCAM_64MP_DEFAULT_MODE_INDEX].crop;
++	*try_crop = arducam_64mp->active_mode.crop;
+ 
+ 	mutex_unlock(&arducam_64mp->mutex);
+ 
+@@ -1675,16 +1372,16 @@
+ 		return -EINVAL;
+ 
+ 	if (fse->pad == IMAGE_PAD) {
+-		if (fse->index >= ARRAY_SIZE(supported_modes))
++		if (fse->index > 0)
+ 			return -EINVAL;
+ 
+ 		if (fse->code != arducam_64mp_get_format_code(arducam_64mp))
+ 			return -EINVAL;
+ 
+-		fse->min_width = supported_modes[fse->index].width;
+-		fse->max_width = fse->min_width;
+-		fse->min_height = supported_modes[fse->index].height;
+-		fse->max_height = fse->min_height;
++		fse->min_width = ARDUCAM_64MP_TILE_MIN_W;
++		fse->max_width = ARDUCAM_64MP_TILE_MAX_W;
++		fse->min_height = ARDUCAM_64MP_TILE_MIN_H;
++		fse->max_height = ARDUCAM_64MP_TILE_MAX_H;
+ #ifdef MEDIA_BUS_FMT_SENSOR_DATA
+ 	} else {
+ 		if (fse->code != MEDIA_BUS_FMT_SENSOR_DATA || fse->index > 0)
+@@ -1778,16 +1475,7 @@
+ arducam_64mp_get_frame_length(const struct arducam_64mp_mode *mode,
+ 			      const struct v4l2_fract *timeperframe)
+ {
+-	u64 frame_length;
+-
+-	frame_length = (u64)timeperframe->numerator * ARDUCAM_64MP_PIXEL_RATE;
+-	do_div(frame_length,
+-	       (u64)timeperframe->denominator * mode->line_length_pix);
+-
+-	if (WARN_ON(frame_length > ARDUCAM_64MP_FRAME_LENGTH_MAX))
+-		frame_length = ARDUCAM_64MP_FRAME_LENGTH_MAX;
+-
+-	return max_t(unsigned int, frame_length, mode->height);
++	return ARDUCAM_64MP_TILE_FRAME_LENGTH;
+ }
+ 
+ static void arducam_64mp_set_framing_limits(struct arducam_64mp *arducam_64mp)
+@@ -1809,8 +1497,7 @@
+ 	/* Update limits and set FPS to default */
+ 	__v4l2_ctrl_modify_range(arducam_64mp->vblank,
+ 				 frm_length_min - mode->height,
+-				 ((1 << ARDUCAM_64MP_LONG_EXP_SHIFT_MAX) *
+-				  ARDUCAM_64MP_FRAME_LENGTH_MAX) - mode->height,
++				 ARDUCAM_64MP_TILE_FRAME_LENGTH - mode->height,
+ 				 1, frm_length_default - mode->height);
+ 
+ 	/* Setting this will adjust the exposure limits as well. */
+@@ -1832,7 +1519,8 @@
+ 				       struct v4l2_subdev_format *fmt)
+ {
+ 	struct v4l2_mbus_framefmt *framefmt;
+-	const struct arducam_64mp_mode *mode;
++	struct v4l2_rect *try_crop;
++	struct v4l2_rect cand;
+ 	struct arducam_64mp *arducam_64mp = to_arducam_64mp(sd);
+ 
+ 	if (fmt->pad >= NUM_PADS)
+@@ -1844,18 +1532,50 @@
+ 		/* Bayer order varies with flips */
+ 		fmt->format.code = arducam_64mp_get_format_code(arducam_64mp);
+ 
+-		mode = v4l2_find_nearest_size(supported_modes,
+-					      ARRAY_SIZE(supported_modes),
+-					      width, height,
+-					      fmt->format.width,
+-					      fmt->format.height);
+-		arducam_64mp_update_image_pad_format(arducam_64mp, mode, fmt);
+ 		if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
++			if (!sd_state) {
++				mutex_unlock(&arducam_64mp->mutex);
++				return -EINVAL;
++			}
++			try_crop = v4l2_subdev_get_try_crop(sd, sd_state,
++							    fmt->pad);
+ 			framefmt = v4l2_subdev_get_try_format(sd, sd_state,
+ 							      fmt->pad);
++			cand = *try_crop;
++			cand.width = fmt->format.width;
++			cand.height = fmt->format.height;
++			if (!arducam_64mp_valid_tile_rect(&cand)) {
++				cand.left = 0;
++				cand.top = 0;
++			}
++			if (arducam_64mp_valid_tile_rect(&cand))
++				*try_crop = cand;
++			fmt->format.width = try_crop->width;
++			fmt->format.height = try_crop->height;
++			fmt->format.field = V4L2_FIELD_NONE;
++			arducam_64mp_reset_colorspace(&fmt->format);
+ 			*framefmt = fmt->format;
+ 		} else {
+-			arducam_64mp->mode = mode;
++			if (arducam_64mp->streaming) {
++				mutex_unlock(&arducam_64mp->mutex);
++				return -EBUSY;
++			}
++			cand = arducam_64mp->active_mode.crop;
++			cand.width = fmt->format.width;
++			cand.height = fmt->format.height;
++			if (!arducam_64mp_valid_tile_rect(&cand)) {
++				cand.left = 0;
++				cand.top = 0;
++			}
++			if (arducam_64mp_valid_tile_rect(&cand)) {
++				arducam_64mp->active_mode.crop = cand;
++				arducam_64mp->active_mode.width = cand.width;
++				arducam_64mp->active_mode.height = cand.height;
++			}
++			arducam_64mp->mode = &arducam_64mp->active_mode;
++			arducam_64mp_update_image_pad_format(arducam_64mp,
++							     arducam_64mp->mode,
++							     fmt);
+ 			arducam_64mp->fmt_code = fmt->format.code;
+ 			arducam_64mp_set_framing_limits(arducam_64mp);
+ 		}
+@@ -1898,13 +1618,22 @@
+ 				      struct v4l2_subdev_pad_config *sd_state,
+ 				      struct v4l2_subdev_selection *sel)
+ {
++	if (sel->pad != IMAGE_PAD)
++		return -EINVAL;
++
+ 	switch (sel->target) {
+ 	case V4L2_SEL_TGT_CROP: {
+ 		struct arducam_64mp *arducam_64mp = to_arducam_64mp(sd);
++		const struct v4l2_rect *crop;
+ 
+ 		mutex_lock(&arducam_64mp->mutex);
+-		sel->r = *__arducam_64mp_get_pad_crop(arducam_64mp, sd_state,
+-						      sel->pad, sel->which);
++		crop = __arducam_64mp_get_pad_crop(arducam_64mp, sd_state,
++						   sel->pad, sel->which);
++		if (!crop) {
++			mutex_unlock(&arducam_64mp->mutex);
++			return -EINVAL;
++		}
++		sel->r = *crop;
+ 		mutex_unlock(&arducam_64mp->mutex);
+ 
+ 		return 0;
+@@ -1920,15 +1649,68 @@
+ 
+ 	case V4L2_SEL_TGT_CROP_DEFAULT:
+ 	case V4L2_SEL_TGT_CROP_BOUNDS:
+-		sel->r.left = ARDUCAM_64MP_PIXEL_ARRAY_LEFT;
+-		sel->r.top = ARDUCAM_64MP_PIXEL_ARRAY_TOP;
+-		sel->r.width = ARDUCAM_64MP_PIXEL_ARRAY_WIDTH;
+-		sel->r.height = ARDUCAM_64MP_PIXEL_ARRAY_HEIGHT;
++		sel->r.left = 0;
++		sel->r.top = 0;
++		sel->r.width = ARDUCAM_64MP_TILE_CANVAS_W;
++		sel->r.height = ARDUCAM_64MP_TILE_CANVAS_H;
+ 
+ 		return 0;
+ 	}
+ 
+ 	return -EINVAL;
++}
++
++static int arducam_64mp_set_selection(struct v4l2_subdev *sd,
++				      struct v4l2_subdev_pad_config *sd_state,
++				      struct v4l2_subdev_selection *sel)
++{
++	struct arducam_64mp *arducam_64mp = to_arducam_64mp(sd);
++	struct v4l2_rect *try_crop;
++	struct v4l2_mbus_framefmt *try_fmt;
++
++	if (sel->pad != IMAGE_PAD)
++		return -EINVAL;
++
++	if (sel->target != V4L2_SEL_TGT_CROP)
++		return -EINVAL;
++
++	if (sel->flags & ~(V4L2_SEL_FLAG_GE | V4L2_SEL_FLAG_LE))
++		return -EINVAL;
++
++	/* Strict exact validation: never round or clamp ROI silently. */
++	if (!arducam_64mp_valid_tile_rect(&sel->r))
++		return -EINVAL;
++
++	mutex_lock(&arducam_64mp->mutex);
++
++	if (sel->which == V4L2_SUBDEV_FORMAT_TRY) {
++		if (!sd_state) {
++			mutex_unlock(&arducam_64mp->mutex);
++			return -EINVAL;
++		}
++		try_crop = v4l2_subdev_get_try_crop(sd, sd_state, sel->pad);
++		try_fmt = v4l2_subdev_get_try_format(sd, sd_state, sel->pad);
++		*try_crop = sel->r;
++		try_fmt->width = sel->r.width;
++		try_fmt->height = sel->r.height;
++	} else if (sel->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
++		if (arducam_64mp->streaming) {
++			mutex_unlock(&arducam_64mp->mutex);
++			return -EBUSY;
++		}
++		arducam_64mp->active_mode.crop = sel->r;
++		arducam_64mp->active_mode.width = sel->r.width;
++		arducam_64mp->active_mode.height = sel->r.height;
++		arducam_64mp->mode = &arducam_64mp->active_mode;
++		arducam_64mp_set_framing_limits(arducam_64mp);
++	} else {
++		mutex_unlock(&arducam_64mp->mutex);
++		return -EINVAL;
++	}
++
++	mutex_unlock(&arducam_64mp->mutex);
++
++	return 0;
+ }
+ 
+ /* Start streaming */
+@@ -1936,7 +1718,23 @@
+ {
+ 	struct i2c_client *client = v4l2_get_subdevdata(&arducam_64mp->sd);
+ 	const struct arducam_64mp_reg_list *reg_list;
++	struct v4l2_rect crop;
+ 	int ret;
++
++	if (arducam_64mp->hflip->val || arducam_64mp->vflip->val) {
++		dev_err(&client->dev,
++			"TILES_ERR flip unsupported in multi-ROI tile mode (h=%d v=%d)\n",
++			arducam_64mp->hflip->val, arducam_64mp->vflip->val);
++		return -EINVAL;
++	}
++
++	crop = arducam_64mp->active_mode.crop;
++	if (!arducam_64mp_valid_tile_rect(&crop)) {
++		dev_err(&client->dev,
++			"TILES_ERR invalid active crop (%d,%d)/%ux%u\n",
++			crop.left, crop.top, crop.width, crop.height);
++		return -EINVAL;
++	}
+ 
+ 	if (!arducam_64mp->common_regs_written) {
+ 		ret = arducam_64mp_write_regs(arducam_64mp, mode_common_regs,
+@@ -1950,7 +1748,7 @@
+ 		arducam_64mp->common_regs_written = true;
+ 	}
+ 
+-	/* Apply default values of current mode */
++	/* Apply full-resolution unbinned base register table (exact Pi 14b35093) */
+ 	reg_list = &arducam_64mp->mode->reg_list;
+ 	ret = arducam_64mp_write_regs(arducam_64mp, reg_list->regs,
+ 				      reg_list->num_of_regs);
+@@ -1959,10 +1757,87 @@
+ 		return ret;
+ 	}
+ 
+-	/* Apply customized values from user */
+-	ret =  __v4l2_ctrl_handler_setup(arducam_64mp->sd.ctrl_handler);
++	/* Program only digital crop offset/size (0x0408..0x040f) and output size (0x034c..0x034f) */
++	{
++		const struct arducam_64mp_reg tile_crop_regs[] = {
++			{ 0x0408, (u8)((u32)crop.left >> 8) },
++			{ 0x0409, (u8)((u32)crop.left & 0xff) },
++			{ 0x040a, (u8)((u32)crop.top >> 8) },
++			{ 0x040b, (u8)((u32)crop.top & 0xff) },
++			{ 0x040c, (u8)(crop.width >> 8) },
++			{ 0x040d, (u8)(crop.width & 0xff) },
++			{ 0x040e, (u8)(crop.height >> 8) },
++			{ 0x040f, (u8)(crop.height & 0xff) },
++			{ 0x034c, (u8)(crop.width >> 8) },
++			{ 0x034d, (u8)(crop.width & 0xff) },
++			{ 0x034e, (u8)(crop.height >> 8) },
++			{ 0x034f, (u8)(crop.height & 0xff) },
++		};
++
++		ret = arducam_64mp_write_regs(arducam_64mp, tile_crop_regs,
++					      ARRAY_SIZE(tile_crop_regs));
++		if (ret) {
++			dev_err(&client->dev, "%s failed to set tile crop regs\n",
++				__func__);
++			return ret;
++		}
++	}
++
++	/* Apply customized values from user (vblank/frame_length=7030, exposure, gains, orientation) */
++	ret = __v4l2_ctrl_handler_setup(arducam_64mp->sd.ctrl_handler);
+ 	if (ret)
+ 		return ret;
++
++	/* Read back all 15 L0-verified registers before enabling stream-on. */
++	{
++		const struct {
++			u16 reg;
++			u32 len;
++			u32 expected;
++		} verify_regs[] = {
++			{ 0x0342, 2, ARDUCAM_64MP_TILE_LINE_LENGTH },
++			{ 0x0340, 2, ARDUCAM_64MP_TILE_FRAME_LENGTH },
++			{ 0x0344, 2, 0 },
++			{ 0x0346, 2, 0 },
++			{ 0x0348, 2, 9247 },
++			{ 0x034a, 2, 6943 },
++			{ 0x0900, 1, 0x00 },
++			{ 0x0901, 1, 0x11 },
++			{ 0x0902, 1, 0x0a },
++			{ 0x0408, 2, (u32)crop.left },
++			{ 0x040a, 2, (u32)crop.top },
++			{ 0x040c, 2, crop.width },
++			{ 0x040e, 2, crop.height },
++			{ 0x034c, 2, crop.width },
++			{ 0x034e, 2, crop.height },
++		};
++		unsigned int i;
++		u32 observed;
++
++		for (i = 0; i < ARRAY_SIZE(verify_regs); i++) {
++			ret = arducam_64mp_read_reg(client,
++						    verify_regs[i].reg,
++						    verify_regs[i].len,
++						    &observed);
++			if (ret) {
++				dev_err(&client->dev,
++					"TILES_READBACK_IOERR reg=0x%04x ret=%d\n",
++					verify_regs[i].reg, ret);
++				return ret;
++			}
++			if (observed != verify_regs[i].expected) {
++				dev_err(&client->dev,
++					"TILES_READBACK_MISMATCH reg=0x%04x observed=%u expected=%u\n",
++					verify_regs[i].reg, observed,
++					verify_regs[i].expected);
++				return -EIO;
++			}
++		}
++	}
++
++	dev_info(&client->dev,
++		 "TILES_READBACK_OK left=%u top=%u width=%u height=%u frame=7030 line=46770 bin=00/11/0a\n",
++		 (u32)crop.left, (u32)crop.top, crop.width, crop.height);
+ 
+ 	/* set stream on register */
+ 	return arducam_64mp_write_reg(arducam_64mp,
+@@ -1974,21 +1849,8 @@
+ static unsigned int
+ arducam_64mp_standby_delay_ms(struct arducam_64mp *arducam_64mp)
+ {
+-	u64 frame_lines, frame_us;
+-	unsigned int delay_ms;
+-
+-	if (!arducam_64mp->mode || !arducam_64mp->vblank)
+-		return ARDUCAM_64MP_STANDBY_MIN_MS;
+-
+-	frame_lines = (u64)arducam_64mp->mode->height +
+-		      (u64)max_t(s32, arducam_64mp->vblank->val, 0);
+-	frame_us = frame_lines * arducam_64mp->mode->line_length_pix;
+-	do_div(frame_us, ARDUCAM_64MP_PIXEL_RATE / 1000000);
+-	do_div(frame_us, 1000);
+-	delay_ms = (unsigned int)min_t(u64, frame_us + 2,
+-				       ARDUCAM_64MP_STANDBY_MAX_MS);
+-
+-	return max_t(unsigned int, delay_ms, ARDUCAM_64MP_STANDBY_MIN_MS);
++	/* >2x L0-measured 365.300ms frame period for safe LP-11 settling. */
++	return ARDUCAM_64MP_STANDBY_MAX_MS;
+ }
+ 
+ /* Stop streaming */
+@@ -2238,6 +2100,7 @@
+ 	.get_fmt = arducam_64mp_get_pad_format,
+ 	.set_fmt = arducam_64mp_set_pad_format,
+ 	.get_selection = arducam_64mp_get_selection,
++	.set_selection = arducam_64mp_set_selection,
+ 	.enum_frame_size = arducam_64mp_enum_frame_size,
+ };
+ 
+@@ -2449,6 +2312,9 @@
+ 	u32 xclk_freq;
+ 	int ret;
+ 
++	if (fullres_tiles_mode != 1)
++		return -EINVAL;
++
+ 	arducam_64mp = devm_kzalloc(&client->dev, sizeof(*arducam_64mp),
+ 				    GFP_KERNEL);
+ 	if (!arducam_64mp)
+@@ -2510,8 +2376,9 @@
+ 	if (ret)
+ 		goto error_power_off;
+ 
+-	/* Set the initial ACTIVE mode to the CRU draft default. */
+-	arducam_64mp->mode = &supported_modes[ARDUCAM_64MP_DEFAULT_MODE_INDEX];
++	/* Set the initial ACTIVE mode to L0-verified 2288x1736 @ (0,0). */
++	arducam_64mp->active_mode = supported_modes[ARDUCAM_64MP_DEFAULT_MODE_INDEX];
++	arducam_64mp->mode = &arducam_64mp->active_mode;
+ 	arducam_64mp->fmt_code = MEDIA_BUS_FMT_SRGGB10_1X10;
+ 
+ 	/* Keep the original idle policy; unwind active/suspended states below. */

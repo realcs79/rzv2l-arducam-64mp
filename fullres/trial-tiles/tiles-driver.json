@@ -1,0 +1,54 @@
+{
+  "driver": "arducam_64mp multi-ROI tiles (V4L2_SEL_TGT_CROP)",
+  "license": "GPL-2.0",
+  "experimental": true,
+  "base_source_sha256": "d4b5c6ad759f14879dc48d762596931c39bcd9e31d7ec0869ff3d72f6db2a20f",
+  "source_sha256": "8bc1dadf74ed5b894c957127d5076b0c460a091e7050cf1058aedef1b620cc42",
+  "marker_param": {
+    "name": "fullres_tiles_mode",
+    "value": 1,
+    "mode": "0444"
+  },
+  "canvas_bounds": {
+    "left": 0,
+    "top": 0,
+    "width": 9152,
+    "height": 6944
+  },
+  "tile_limits": {
+    "min_width": 320,
+    "max_width": 2800,
+    "min_height": 240,
+    "max_height": 4088,
+    "alignment": 8,
+    "default_rect": {
+      "left": 0,
+      "top": 0,
+      "width": 2288,
+      "height": 1736
+    }
+  },
+  "locked_timing": {
+    "line_length_pix": 46770,
+    "frame_length": 7030,
+    "measured_period_ms_l0": 365.3,
+    "standby_delay_ms": 750
+  },
+  "dynamic_registers": [
+    "0x0408",
+    "0x0409",
+    "0x040a",
+    "0x040b",
+    "0x040c",
+    "0x040d",
+    "0x040e",
+    "0x040f",
+    "0x034c",
+    "0x034d",
+    "0x034e",
+    "0x034f"
+  ],
+  "readback_registers_count": 15,
+  "flips_allowed": false,
+  "streaming_crop_change_allowed": false
+}

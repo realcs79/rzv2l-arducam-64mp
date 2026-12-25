@@ -1,0 +1,185 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 realcs79
+#
+# rzcam-list: List Arducam 64MP sensor modes and RZBoard V2L CRU compatibility.
+# Read-only; safe to run with or without root and before/after insmod.
+set -eu
+
+JSON_MODE=0
+
+usage() {
+    cat <<'EOF'
+Usage:
+  rzcam-list [--json] [-h|--help]
+
+Lists all 6 modes in arducam_64mp supported_modes[] (KO b065dbb1 / source d4b5c6ad)
+with RZ/V2L CRU width limit (max_width=2800, max_height=4096) compatibility status.
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --json) JSON_MODE=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "rzcam-list: ERROR: unknown option: $1" >&2; exit 2 ;;
+    esac
+done
+
+if [ "$JSON_MODE" = 1 ]; then
+    cat <<'EOF'
+{
+  "sensor": "arducam_64mp (chip_id 0x4136, KO b065dbb1 / source d4b5c6ad)",
+  "cru_limits": {
+    "max_width": 2800,
+    "max_height": 4096,
+    "source": "rzg2l-core.c:633-637, rzg2l-v4l2.c:205-206"
+  },
+  "modes": [
+    {
+      "index": 3,
+      "mode": "full4x4",
+      "aliases": ["4mp", "full", "2312x1736"],
+      "width": 2312,
+      "height": 1736,
+      "aspect": "4:3",
+      "crop": "0,0 9248x6944 (4x4 binned full FOV)",
+      "line_length_pix": 13152,
+      "vblank_min": 545,
+      "default_exposure_max": 2233,
+      "nominal_fps": 30.0,
+      "cru_compatible": true,
+      "status": "verified",
+      "status_ko": "확인됨 (RAW10 0누락 30fps, YUYV+LMX 컬러 확인)"
+    },
+    {
+      "index": 4,
+      "mode": "1080p",
+      "aliases": ["fhd", "1920x1080"],
+      "width": 1920,
+      "height": 1080,
+      "aspect": "16:9",
+      "crop": "784,1312 7680x4320",
+      "line_length_pix": 10723,
+      "vblank_min": 318,
+      "default_exposure_max": 1350,
+      "nominal_fps": 60.037,
+      "cru_compatible": true,
+      "status": "verified",
+      "status_ko": "확인됨 (RAW10과 YUYV 컬러 정지 사진; 프레임 속도는 미측정)"
+    },
+    {
+      "index": 5,
+      "mode": "720p",
+      "aliases": ["hd", "1280x720"],
+      "width": 1280,
+      "height": 720,
+      "aspect": "16:9",
+      "crop": "2064,2032 5120x2880 (KO default initial mode)",
+      "line_length_pix": 7620,
+      "vblank_min": 264,
+      "default_exposure_max": 936,
+      "nominal_fps": 120.031,
+      "cru_compatible": true,
+      "status": "verified",
+      "status_ko": "확인됨 (RAW10과 YUYV 컬러 정지 사진; 프레임 속도는 미측정)"
+    },
+    {
+      "index": 0,
+      "mode": null,
+      "aliases": ["9152x6944"],
+      "width": 9152,
+      "height": 6944,
+      "aspect": "4:3",
+      "crop": "0,0 9248x6944 (unbinned 64MP)",
+      "line_length_pix": 46770,
+      "vblank_min": 183,
+      "default_exposure_max": 7079,
+      "nominal_fps": 2.7,
+      "cru_compatible": false,
+      "status": "unsupported",
+      "status_ko": "불가 (폭 9152 > CRU 상한 2800; L0 ROI 2288x1736은 별도 실험 KO 필요로 1차 범위 제외)"
+    },
+    {
+      "index": 1,
+      "mode": null,
+      "aliases": ["4624x3472"],
+      "width": 4624,
+      "height": 3472,
+      "aspect": "4:3",
+      "crop": "0,0 9248x6944 (2x2 binned)",
+      "line_length_pix": 25495,
+      "vblank_min": 58,
+      "default_exposure_max": 3482,
+      "nominal_fps": 10.0,
+      "cru_compatible": false,
+      "status": "unsupported",
+      "status_ko": "불가 (폭 4624 > CRU 상한 2800)"
+    },
+    {
+      "index": 2,
+      "mode": null,
+      "aliases": ["3840x2160"],
+      "width": 3840,
+      "height": 2160,
+      "aspect": "16:9",
+      "crop": "784,1312 7680x4320 (4K UHD)",
+      "line_length_pix": 20151,
+      "vblank_min": 73,
+      "default_exposure_max": 2185,
+      "nominal_fps": 20.001,
+      "cru_compatible": false,
+      "status": "unsupported",
+      "status_ko": "불가 (폭 3840 > CRU 상한 2800)"
+    }
+  ],
+  "experimental_separate_ko_modes": [
+    {
+      "mode": "roi-l0",
+      "aliases": ["l0", "2288x1736"],
+      "width": 2288,
+      "height": 1736,
+      "requires_ko": "L0 experimental KO (51a9f9c3, separate clean boot; set RZCAM_L0_KO)",
+      "line_length_pix": 46770,
+      "vblank_fixed": 5294,
+      "default_exposure_max": 6982,
+      "measured_fps": 2.7375,
+      "cru_compatible": true,
+      "status": "experimental_raw10_measured_spatial_unvalidated",
+      "status_ko": "실험용 별도 KO (RAW10 4프레임 수신 확인, 1:1 공간 정합 미확정, 라이브 KO 교체 금지)"
+    }
+  ]
+}
+EOF
+    exit 0
+fi
+
+cat <<'EOF'
+RZBoard V2L Arducam 64MP Supported Modes (KO b065dbb1 / CRU max_width=2800)
+===========================================================================
+
+Usable with rzcam-still / rzcam-raw (width <= 2800):
+  MODE      RESOLUTION   FPS    VBLANK_MIN  EXP_MAX_DEF  STATUS
+  full4x4   2312x1736    30.0   545         2233         확인됨 (RAW10 0누락, YUYV+LMX 확인) [default, alias: 4mp]
+  1080p     1920x1080    60.0   318         1350         확인됨 (RAW10, YUYV 정지 사진) [alias: fhd]
+  720p      1280x720    120.0   264          936         확인됨 (RAW10, YUYV 정지 사진) [alias: hd]
+
+Unsupported on RZ/V2L CRU (width > 2800, rzg2l-core.c:633-637):
+  -         9152x6944     2.7   183         7079         불가 (폭 9152 > 2800; 단일 프레임 불가)
+  -         4624x3472    10.0    58         3482         불가 (폭 4624 > 2800)
+  -         3840x2160    20.0    73         2185         불가 (폭 3840 > 2800)
+
+Experimental Separate-KO Mode (clean boot with RZCAM_L0_KO=L0 KO 51a9f9c3; NO live KO swap):
+  roi-l0    2288x1736     2.7  5294         6982         실험용 (비닝 없는 좌상단 ROI; RAW10 수신 확인, 공간 정합 미확정)
+
+Notes:
+  - Default color path: CRU HW demosaic YUYV + Linear Matrix (-14,-15,-13,2064,1088,1746) + gain 896 + gamma 2.2
+  - When --exposure exceeds EXP_MAX_DEF (e.g. 1200 on 720p), vertical_blanking is raised automatically (<=350ms guard).
+  - Offline multi-tile RAW10 stitching: rzcam-still --tiles <manifest.json> -o <preview.jpg> [--raw-out full.raw]
+EOF
+
+if [ -d /sys/module/arducam_64mp ]; then
+    echo "Runtime: arducam_64mp=LOADED video0=$([ -c /dev/video0 ] && echo PRESENT || echo MISSING)"
+else
+    echo "Runtime: arducam_64mp=UNLOADED (auto-loaded on first rzcam-still/rzcam-raw run)"
+fi
